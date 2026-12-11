@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a bug, crash, parity discrepancy, or build failure
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of what happened and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Commands, feature flags, or minimal code snippet.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g., Ubuntu 24.04 x86_64, rustc 1.97, features = [v2, nusb, wgpu]"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Backtrace
+      render: shell

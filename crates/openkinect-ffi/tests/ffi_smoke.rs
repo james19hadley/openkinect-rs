@@ -1,0 +1,983 @@
+#![allow(unsafe_code, clippy::cast_possible_truncation)]
+
+use core::cell::UnsafeCell;
+use core::ffi::{CStr, c_void};
+use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+use std::path::PathBuf;
+use std::process::Command;
+use std::ptr;
+
+use openkinect_ffi::{
+    OK_COLOR_BGRX32, OK_COLOR_RAW, OK_COLOR_RGB24, OK_DEPTH_COMPUTE_AUTO, OK_DEPTH_MM_F32,
+    OK_DEPTH_MM_U16, OK_GENERATION_V1, OK_GENERATION_V2, OK_IR_F32, OK_IR_NONE, OK_IR_U8,
+    OK_IR_U16, OK_USB_DEFAULT, OkColorFrameView, OkDepthFrameView, OkDeviceInfo, OkDimensions,
+    OkIntrinsics, OkMetadata, OkOptions, OkSource, OkStatus, ok_clear_error,
+    ok_color_view_to_rgb24, ok_color_view_to_rgba8, ok_depth_view_ir_to_f32,
+    ok_depth_view_ir_to_u16, ok_depth_view_to_f32, ok_depth_view_to_u16, ok_depth_view_to_xyz,
+    ok_discover_devices, ok_host_monotonic_ns, ok_last_error, ok_mock_push_depth_f32,
+    ok_mock_push_depth_u16, ok_mock_push_frame_f32, ok_mock_push_frame_u16, ok_options_default,
+    ok_project_pixel_to_3d, ok_source_create_mock, ok_source_destroy, ok_source_is_streaming,
+    ok_source_metadata, ok_source_open_by_serial, ok_source_poll_events,
+    ok_source_set_color_callback, ok_source_set_depth_callback, ok_source_start, ok_source_stop,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Default)]
+struct CaptureState {
+    frames: usize,
+    last_width: u32,
+    last_height: u32,
+    last_format: u32,
+    last_ir_format: u32,
+    last_first_f32: f32,
+    last_first_u16: u16,
+}
+
+unsafe extern "C" fn on_depth_frame(view_ptr: *const OkDepthFrameView, user_data: *mut c_void) {
+    if view_ptr.is_null() || user_data.is_null() {
+        return;
+    }
+    // SAFETY: Guaranteed non-null by `openkinect-ffi` callback contract & test caller.
+    let view = unsafe { &*view_ptr };
+    // SAFETY: Caller passes `&mut CaptureState` while poll_events runs synchronously.
+    let state = unsafe { &mut *user_data.cast::<CaptureState>() };
+    state.frames += 1;
+    state.last_width = view.width;
+    state.last_height = view.height;
+    state.last_format = view.depth_format;
+    state.last_ir_format = view.ir_format;
+
+    let mut f32_buf = vec![0.0_f32; view.depth_len];
+    let st_f = unsafe { ok_depth_view_to_f32(view_ptr, f32_buf.as_mut_ptr(), f32_buf.len()) };
+    assert_eq!(st_f, OkStatus::Ok);
+    state.last_first_f32 = f32_buf[0];
+
+    let mut u16_buf = vec![0_u16; view.depth_len];
+    let st_u = unsafe { ok_depth_view_to_u16(view_ptr, u16_buf.as_mut_ptr(), u16_buf.len()) };
+    assert_eq!(st_u, OkStatus::Ok);
+    state.last_first_u16 = u16_buf[0];
+}
+
+#[test]
+fn ffi_mock_errors_and_projection() {
+    let opts = ok_options_default();
+    assert_eq!(opts.enable_color, 1);
+    let _ = ok_host_monotonic_ns();
+
+    unsafe {
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V2,
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                ptr::null_mut()
+            ),
+            OkStatus::NullPointer
+        );
+        let msg = CStr::from_ptr(ok_last_error())
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(msg, "");
+        ok_clear_error();
+        assert_eq!(CStr::from_ptr(ok_last_error()).to_bytes(), b"");
+    }
+
+    let intr = OkIntrinsics {
+        fx: 365.0,
+        fy: 365.0,
+        cx: 255.5,
+        cy: 211.5,
+        k1: 0.0,
+        k2: 0.0,
+        k3: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let mut xyz = [0.0_f32; 3];
+    unsafe {
+        assert_eq!(
+            ok_project_pixel_to_3d(&raw const intr, 255.5, 211.5, 1000.0, xyz.as_mut_ptr()),
+            OkStatus::Ok
+        );
+    }
+    assert!((xyz[2] - 1000.0).abs() < 1e-4);
+}
+
+#[test]
+fn ffi_mock_v2_f32_roundtrip() {
+    let intr = OkIntrinsics {
+        fx: 365.0,
+        fy: 365.0,
+        cx: 255.5,
+        cy: 211.5,
+        k1: 0.0,
+        k2: 0.0,
+        k3: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let mut src_v2: *mut OkSource = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V2,
+                c"ffi-test-v2".as_ptr(),
+                &raw const intr,
+                1920,
+                1080,
+                &raw mut src_v2,
+            ),
+            OkStatus::Ok
+        );
+        assert!(!src_v2.is_null());
+
+        let mut meta = MaybeUninit::<OkMetadata>::uninit();
+        assert_eq!(ok_source_metadata(src_v2, meta.as_mut_ptr()), OkStatus::Ok);
+        let meta = meta.assume_init();
+        assert_eq!(meta.generation, OK_GENERATION_V2);
+        assert_eq!(meta.has_intrinsics, 1);
+        assert_eq!(meta.color_dimensions.width, 1920);
+        assert_eq!(
+            CStr::from_ptr(meta.serial.as_ptr()).to_str().ok(),
+            Some("ffi-test-v2")
+        );
+
+        let mut state = CaptureState::default();
+        assert_eq!(
+            ok_source_set_depth_callback(
+                src_v2,
+                Some(on_depth_frame),
+                (&raw mut state).cast::<c_void>(),
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_is_streaming(src_v2), 0);
+        assert_eq!(ok_source_start(src_v2), OkStatus::Ok);
+        assert_eq!(ok_source_is_streaming(src_v2), 1);
+
+        let depth_f32 = [1525.0_f32; 16];
+        let ir_f32 = [250.0_f32; 16];
+        assert_eq!(
+            ok_mock_push_depth_f32(
+                src_v2,
+                4,
+                4,
+                depth_f32.as_ptr(),
+                depth_f32.len(),
+                ir_f32.as_ptr(),
+                ir_f32.len(),
+                1234,
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src_v2, 0), OkStatus::Ok);
+        assert_eq!(state.frames, 1);
+        assert_eq!(state.last_width, 4);
+        assert_eq!(state.last_height, 4);
+        assert_eq!(state.last_format, OK_DEPTH_MM_F32);
+        assert_eq!(state.last_ir_format, OK_IR_F32);
+        assert!((state.last_first_f32 - 1525.0).abs() < 1e-4);
+        assert_eq!(state.last_first_u16, 1525);
+
+        assert_eq!(ok_source_stop(src_v2), OkStatus::Ok);
+        assert_eq!(ok_source_is_streaming(src_v2), 0);
+        ok_source_destroy(src_v2);
+    }
+}
+
+#[test]
+fn ffi_mock_v1_u16_and_color_roundtrip() {
+    let mut src_v1: *mut OkSource = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V1,
+                c"ffi-test-v1".as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                &raw mut src_v1,
+            ),
+            OkStatus::Ok
+        );
+        let mut state = CaptureState::default();
+        assert_eq!(
+            ok_source_set_depth_callback(
+                src_v1,
+                Some(on_depth_frame),
+                (&raw mut state).cast::<c_void>(),
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_start(src_v1), OkStatus::Ok);
+        let depth_u16 = [890_u16; 12];
+        let ir_u16 = [77_u16; 12];
+        assert_eq!(
+            ok_mock_push_depth_u16(
+                src_v1,
+                4,
+                3,
+                depth_u16.as_ptr(),
+                depth_u16.len(),
+                ir_u16.as_ptr(),
+                ir_u16.len(),
+                5678,
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src_v1, -1), OkStatus::Ok);
+        assert_eq!(state.last_format, OK_DEPTH_MM_U16);
+        assert_eq!(state.last_ir_format, OK_IR_U16);
+        assert!((state.last_first_f32 - 890.0).abs() < 1e-4);
+        assert_eq!(state.last_first_u16, 890);
+        ok_source_destroy(src_v1);
+        ok_source_destroy(ptr::null_mut());
+    }
+
+    let bgrx = [10_u8, 20, 30, 0, 40, 50, 60, 0];
+    let mut rgba = [0_u8; 8];
+    let cview = OkColorFrameView {
+        format: OK_COLOR_BGRX32,
+        width: 2,
+        height: 1,
+        device_ticks: 0,
+        monotonic_ns: 0,
+        sequence: 0,
+        has_monotonic_ns: 0,
+        has_sequence: 0,
+        reserved: 0,
+        data_ptr: bgrx.as_ptr(),
+        data_len: bgrx.len(),
+    };
+    unsafe {
+        assert_eq!(
+            ok_color_view_to_rgba8(&raw const cview, rgba.as_mut_ptr(), rgba.len()),
+            OkStatus::Ok
+        );
+    }
+    assert_eq!(rgba, [30, 20, 10, 255, 60, 50, 40, 255]);
+    assert!(size_of::<OkDepthFrameView>() >= 48);
+}
+
+#[test]
+fn c_and_cpp20_headers_compile_cleanly_under_pedantic_warnings() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("include");
+
+    if Command::new("gcc").arg("--version").output().is_ok() {
+        let out = Command::new("gcc")
+            .args([
+                "-std=c11",
+                "-x",
+                "c",
+                "-fsyntax-only",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-I",
+            ])
+            .arg(&include_dir)
+            .arg(include_dir.join("openkinect.h"))
+            .output();
+        if let Ok(res) = out {
+            assert!(
+                res.status.success(),
+                "C11 header check failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+    }
+
+    if Command::new("g++").arg("--version").output().is_ok() {
+        let out = Command::new("g++")
+            .args([
+                "-std=c++20",
+                "-x",
+                "c++-header",
+                "-fsyntax-only",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-I",
+            ])
+            .arg(&include_dir)
+            .arg(include_dir.join("openkinect.hpp"))
+            .output();
+        if let Ok(res) = out {
+            assert!(
+                res.status.success(),
+                "C++20 header check failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+        }
+    }
+}
+
+struct DualCap {
+    depth_frames: usize,
+    color_frames: usize,
+    last_monotonic: u64,
+    last_seq: u32,
+    intr: OkIntrinsics,
+    ir_f32: [f32; 4],
+    ir_u16: [u16; 4],
+    xyz: [f32; 12],
+    rgb24: [u8; 12],
+    rgba8: [u8; 16],
+}
+
+unsafe extern "C" fn dual_depth_cb(view_ptr: *const OkDepthFrameView, ctx: *mut c_void) {
+    if view_ptr.is_null() || ctx.is_null() {
+        return;
+    }
+    // SAFETY: Valid pointers guaranteed by FFI callback contract.
+    let view = unsafe { &*view_ptr };
+    // SAFETY: Caller passes valid `&mut DualCap` for synchronous `poll_events`.
+    let cap = unsafe { &mut *ctx.cast::<DualCap>() };
+    cap.depth_frames += 1;
+    cap.last_monotonic = if view.has_monotonic_ns != 0 {
+        view.monotonic_ns
+    } else {
+        0
+    };
+    cap.last_seq = if view.has_sequence != 0 {
+        view.sequence
+    } else {
+        0
+    };
+    assert_eq!(
+        unsafe { ok_depth_view_ir_to_f32(view_ptr, cap.ir_f32.as_mut_ptr(), 4) },
+        OkStatus::Ok
+    );
+    assert_eq!(
+        unsafe { ok_depth_view_ir_to_u16(view_ptr, cap.ir_u16.as_mut_ptr(), 4) },
+        OkStatus::Ok
+    );
+    assert_eq!(
+        unsafe { ok_depth_view_to_xyz(view_ptr, &raw const cap.intr, cap.xyz.as_mut_ptr(), 12) },
+        OkStatus::Ok
+    );
+}
+
+unsafe extern "C" fn dual_color_cb(view_ptr: *const OkColorFrameView, ctx: *mut c_void) {
+    if view_ptr.is_null() || ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `&mut DualCap` for synchronous `poll_events`.
+    let cap = unsafe { &mut *ctx.cast::<DualCap>() };
+    cap.color_frames += 1;
+    assert_eq!(
+        unsafe { ok_color_view_to_rgb24(view_ptr, cap.rgb24.as_mut_ptr(), 12) },
+        OkStatus::Ok
+    );
+    assert_eq!(
+        unsafe { ok_color_view_to_rgba8(view_ptr, cap.rgba8.as_mut_ptr(), 16) },
+        OkStatus::Ok
+    );
+}
+
+unsafe fn verify_float_push_roundtrip(src: *mut OkSource, cap: &UnsafeCell<DualCap>) {
+    let float_depth = [f32::NAN, 1000.0, -5.0, 4000.0];
+    let float_ir = [1.2_f32, 2.8, 3.0, 4.0];
+    let rgb24 = [5_u8, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    unsafe {
+        assert_eq!(
+            ok_mock_push_frame_f32(
+                src,
+                2,
+                2,
+                float_depth.as_ptr(),
+                4,
+                float_ir.as_ptr(),
+                4,
+                OK_COLOR_RGB24,
+                2,
+                2,
+                rgb24.as_ptr(),
+                12,
+                22,
+                1_000_000,
+                4
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        let snap = &*cap.get();
+        assert_eq!(snap.depth_frames, 2);
+        assert_eq!(snap.color_frames, 2);
+        assert_eq!(snap.ir_u16, [1, 3, 3, 4]);
+        assert_eq!(snap.rgb24, rgb24);
+    }
+}
+
+#[test]
+fn ffi_ir_rgb24_xyz_and_frame_push_helpers() {
+    let intr = OkIntrinsics {
+        fx: 2.0,
+        fy: 4.0,
+        cx: 1.0,
+        cy: 0.5,
+        k1: 0.0,
+        k2: 0.0,
+        k3: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let mut src: *mut OkSource = ptr::null_mut();
+    let cap = UnsafeCell::new(DualCap {
+        depth_frames: 0,
+        color_frames: 0,
+        last_monotonic: 0,
+        last_seq: 0,
+        intr,
+        ir_f32: [0.0; 4],
+        ir_u16: [0; 4],
+        xyz: [0.0; 12],
+        rgb24: [0; 12],
+        rgba8: [0; 16],
+    });
+
+    unsafe {
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V2,
+                c"ffi-dual".as_ptr(),
+                &raw const intr,
+                2,
+                2,
+                &raw mut src
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_source_set_depth_callback(src, Some(dual_depth_cb), cap.get().cast::<c_void>()),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_source_set_color_callback(src, Some(dual_color_cb), cap.get().cast::<c_void>()),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_start(src), OkStatus::Ok);
+
+        let int_depth = [0_u16, 1000, 2000, 4000];
+        let int_ir = [10_u16, 20, 30, 40];
+        let bgrx = [3_u8, 2, 1, 0, 6, 5, 4, 0, 9, 8, 7, 0, 12, 11, 10, 0];
+        assert_eq!(
+            ok_mock_push_frame_u16(
+                src,
+                2,
+                2,
+                int_depth.as_ptr(),
+                4,
+                int_ir.as_ptr(),
+                4,
+                OK_COLOR_BGRX32,
+                2,
+                2,
+                bgrx.as_ptr(),
+                16,
+                11,
+                999_000,
+                3
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        {
+            let snap = &*cap.get();
+            assert_eq!(snap.depth_frames, 1);
+            assert_eq!(snap.color_frames, 1);
+            assert_eq!(snap.last_monotonic, 999_000);
+            assert_eq!(snap.last_seq, 3);
+            assert_eq!(snap.ir_u16, [10, 20, 30, 40]);
+            assert!((snap.ir_f32[2] - 30.0).abs() < 1e-4);
+            assert!((snap.xyz[4] + 125.0).abs() < 1e-3);
+            assert!((snap.xyz[5] - 1000.0).abs() < 1e-4);
+            assert_eq!(&snap.rgb24[0..3], &[1, 2, 3]);
+            assert_eq!(&snap.rgba8[0..4], &[1, 2, 3, 255]);
+        }
+
+        verify_float_push_roundtrip(src, &cap);
+        ok_source_destroy(src);
+    }
+}
+
+#[test]
+fn ffi_error_and_alignment_checks() {
+    #[repr(align(8))]
+    struct AlignedBytes([u8; 10]);
+
+    let int_depth = [0_u16, 1000, 2000, 4000];
+    let ir_u8 = [12_u8, 34, 56, 78];
+    let rgb24 = [5_u8, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut ir_words = [0_u16; 4];
+    let mut ir_floats = [0.0_f32; 4];
+    let mut rgb_out = [0_u8; 12];
+
+    let u8_ir_view = OkDepthFrameView {
+        depth_format: OK_DEPTH_MM_U16,
+        ir_format: OK_IR_U8,
+        width: 2,
+        height: 2,
+        device_ticks: 0,
+        monotonic_ns: 0,
+        sequence: 0,
+        has_monotonic_ns: 0,
+        has_sequence: 0,
+        reserved: 0,
+        depth_ptr: int_depth.as_ptr().cast::<c_void>(),
+        depth_len: 4,
+        ir_ptr: ir_u8.as_ptr().cast::<c_void>(),
+        ir_len: 4,
+    };
+
+    unsafe {
+        assert_eq!(
+            ok_depth_view_ir_to_u16(&raw const u8_ir_view, ir_words.as_mut_ptr(), 4),
+            OkStatus::Ok
+        );
+        assert_eq!(ir_words, [12, 34, 56, 78]);
+
+        let no_ir_view = OkDepthFrameView {
+            ir_format: OK_IR_NONE,
+            ir_ptr: ptr::null(),
+            ir_len: 0,
+            ..u8_ir_view
+        };
+        assert_eq!(
+            ok_depth_view_ir_to_f32(&raw const no_ir_view, ir_floats.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+
+        let raw_cview = OkColorFrameView {
+            format: OK_COLOR_RAW,
+            width: 2,
+            height: 2,
+            device_ticks: 0,
+            monotonic_ns: 0,
+            sequence: 0,
+            has_monotonic_ns: 0,
+            has_sequence: 0,
+            reserved: 0,
+            data_ptr: rgb24.as_ptr(),
+            data_len: rgb24.len(),
+        };
+        assert_eq!(
+            ok_color_view_to_rgb24(&raw const raw_cview, rgb_out.as_mut_ptr(), 12),
+            OkStatus::UnsupportedBackend
+        );
+
+        let mut aligned_bytes = AlignedBytes([0_u8; 10]);
+        #[allow(clippy::cast_ptr_alignment)]
+        let misaligned_u16 = aligned_bytes.0.as_mut_ptr().add(1).cast::<u16>();
+        assert_eq!(
+            ok_depth_view_to_u16(&raw const u8_ir_view, misaligned_u16, 4),
+            OkStatus::InvalidArgument
+        );
+
+        let auto_opts = OkOptions {
+            usb_backend: OK_USB_DEFAULT,
+            depth_compute: OK_DEPTH_COMPUTE_AUTO,
+            ..ok_options_default()
+        };
+        let mut dummy_src: *mut OkSource = ptr::null_mut();
+        let st = ok_source_open_by_serial(
+            OK_GENERATION_V2,
+            c"NONEXISTENT-AUTO".as_ptr(),
+            &raw const auto_opts,
+            &raw mut dummy_src,
+        );
+        assert!(matches!(
+            st,
+            OkStatus::DeviceNotFound | OkStatus::UnsupportedBackend | OkStatus::Driver
+        ));
+    }
+}
+
+fn find_cdylib_near_test_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let deps_dir = exe.parent()?;
+    let lib_name = format!(
+        "{}openkinect_ffi{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let in_deps = deps_dir.join(&lib_name);
+    if in_deps.exists() {
+        return Some(in_deps);
+    }
+    let in_profile = deps_dir.parent()?.join(&lib_name);
+    in_profile.exists().then_some(in_profile)
+}
+
+#[test]
+fn c_and_cpp20_binaries_compile_link_and_run_cleanly() -> TestResult {
+    let Some(lib_path) = find_cdylib_near_test_exe() else {
+        eprintln!("SKIP c_and_cpp20_binaries_compile_link_and_run_cleanly: cdylib not found");
+        return Ok(());
+    };
+    let lib_dir = lib_path.parent().ok_or("cdylib missing parent dir")?;
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("include");
+    let tests_dir = manifest_dir.join("tests");
+    let out_dir = std::env::temp_dir();
+    let pid = std::process::id();
+
+    let rpath_arg = format!("-Wl,-rpath,{}", lib_dir.display());
+
+    if Command::new("gcc").arg("--version").output().is_ok() {
+        let bin_path = out_dir.join(format!("openkinect_c11_smoke_{pid}"));
+        let compile = Command::new("gcc")
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-I"])
+            .arg(&include_dir)
+            .arg(tests_dir.join("c11_smoke.c"))
+            .arg(&lib_path)
+            .args(["-lm", &rpath_arg, "-o"])
+            .arg(&bin_path)
+            .output()?;
+        assert!(
+            compile.status.success(),
+            "C11 compile/link failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let run = Command::new(&bin_path).output()?;
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            run.status.success(),
+            "C11 smoke executable failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    if Command::new("g++").arg("--version").output().is_ok() {
+        let bin_path = out_dir.join(format!("openkinect_cpp20_smoke_{pid}"));
+        let compile = Command::new("g++")
+            .args([
+                "-std=c++20",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pedantic",
+                "-I",
+            ])
+            .arg(&include_dir)
+            .arg(tests_dir.join("cpp20_smoke.cpp"))
+            .arg(&lib_path)
+            .args([&rpath_arg, "-o"])
+            .arg(&bin_path)
+            .output()?;
+        assert!(
+            compile.status.success(),
+            "C++20 compile/link failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+
+        let run = Command::new(&bin_path).output()?;
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            run.status.success(),
+            "C++20 smoke executable failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ffi_abi_struct_layout_invariants() {
+    assert_eq!(size_of::<OkDimensions>(), 8);
+    assert_eq!(align_of::<OkDimensions>(), 4);
+    assert_eq!(offset_of!(OkDimensions, height), 4);
+
+    assert_eq!(size_of::<OkIntrinsics>(), 36);
+    assert_eq!(align_of::<OkIntrinsics>(), 4);
+    assert_eq!(offset_of!(OkIntrinsics, p2), 32);
+
+    assert_eq!(size_of::<OkOptions>(), 24);
+    assert_eq!(align_of::<OkOptions>(), 4);
+    assert_eq!(offset_of!(OkOptions, min_depth_mm), 16);
+    assert_eq!(offset_of!(OkOptions, max_depth_mm), 20);
+
+    assert_eq!(size_of::<OkDeviceInfo>(), 76);
+    assert_eq!(align_of::<OkDeviceInfo>(), 4);
+    assert_eq!(offset_of!(OkDeviceInfo, serial), 12);
+
+    assert_eq!(size_of::<OkMetadata>(), 188);
+    assert_eq!(align_of::<OkMetadata>(), 4);
+    assert_eq!(offset_of!(OkMetadata, intrinsics), 24);
+    assert_eq!(offset_of!(OkMetadata, serial), 60);
+    assert_eq!(offset_of!(OkMetadata, firmware_version), 124);
+
+    assert_eq!(offset_of!(OkDepthFrameView, device_ticks), 16);
+    assert_eq!(offset_of!(OkDepthFrameView, depth_ptr), 40);
+    assert_eq!(offset_of!(OkColorFrameView, device_ticks), 16);
+    assert_eq!(offset_of!(OkColorFrameView, data_ptr), 40);
+}
+
+#[test]
+fn ffi_rejects_overlapping_buffers() {
+    let mut int_depth = [1000_u16, 1100, 1200, 1300];
+    let mut float_depth = [
+        1000.0_f32, 1100.0, 1200.0, 1300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let mut color_buf = [10_u8; 32];
+    let intr = OkIntrinsics {
+        fx: 2.0,
+        fy: 2.0,
+        cx: 1.0,
+        cy: 1.0,
+        ..OkIntrinsics::default()
+    };
+
+    let u16_view = OkDepthFrameView {
+        depth_format: OK_DEPTH_MM_U16,
+        ir_format: OK_IR_U16,
+        width: 2,
+        height: 2,
+        device_ticks: 0,
+        monotonic_ns: 0,
+        sequence: 0,
+        has_monotonic_ns: 0,
+        has_sequence: 0,
+        reserved: 0,
+        depth_ptr: int_depth.as_ptr().cast::<c_void>(),
+        depth_len: 4,
+        ir_ptr: int_depth.as_ptr().cast::<c_void>(),
+        ir_len: 4,
+    };
+    let f32_view = OkDepthFrameView {
+        depth_format: OK_DEPTH_MM_F32,
+        ir_format: OK_IR_F32,
+        depth_ptr: float_depth.as_ptr().cast::<c_void>(),
+        ir_ptr: float_depth.as_ptr().cast::<c_void>(),
+        ..u16_view
+    };
+    let cview = OkColorFrameView {
+        format: OK_COLOR_BGRX32,
+        width: 2,
+        height: 2,
+        device_ticks: 0,
+        monotonic_ns: 0,
+        sequence: 0,
+        has_monotonic_ns: 0,
+        has_sequence: 0,
+        reserved: 0,
+        data_ptr: color_buf.as_ptr(),
+        data_len: 16,
+    };
+
+    unsafe {
+        // Exact and partial overlap must be rejected before forming Rust slices.
+        assert_eq!(
+            ok_depth_view_to_u16(&raw const u16_view, int_depth.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_depth_view_to_f32(&raw const f32_view, float_depth.as_mut_ptr().add(1), 4),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_depth_view_ir_to_u16(&raw const u16_view, int_depth.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_depth_view_ir_to_f32(&raw const f32_view, float_depth.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_depth_view_to_xyz(
+                &raw const f32_view,
+                &raw const intr,
+                float_depth.as_mut_ptr(),
+                12
+            ),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_color_view_to_rgba8(&raw const cview, color_buf.as_mut_ptr(), 16),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_color_view_to_rgb24(&raw const cview, color_buf.as_mut_ptr().add(4), 12),
+            OkStatus::InvalidArgument
+        );
+
+        // Overlapping out_count and out_devices in ok_discover_devices must be rejected.
+        let mut aligned_buf = [0_usize; 16];
+        let count_ptr = aligned_buf.as_mut_ptr();
+        let dev_ptr = count_ptr.cast::<OkDeviceInfo>();
+        assert_eq!(
+            ok_discover_devices(OK_USB_DEFAULT, dev_ptr, 1, count_ptr),
+            OkStatus::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn ffi_rejects_excessive_slice_lengths_without_ub() {
+    let int_depth = [1000_u16, 1100, 1200, 1300];
+    let color_buf = [10_u8; 16];
+    let u16_view = OkDepthFrameView {
+        depth_format: OK_DEPTH_MM_U16,
+        ir_format: OK_IR_NONE,
+        width: 2,
+        height: 2,
+        device_ticks: 0,
+        monotonic_ns: 0,
+        sequence: 0,
+        has_monotonic_ns: 0,
+        has_sequence: 0,
+        reserved: 0,
+        depth_ptr: int_depth.as_ptr().cast::<c_void>(),
+        depth_len: 4,
+        ir_ptr: ptr::null(),
+        ir_len: 0,
+    };
+    let cview = OkColorFrameView {
+        format: OK_COLOR_BGRX32,
+        width: 2,
+        height: 2,
+        device_ticks: 0,
+        monotonic_ns: 0,
+        sequence: 0,
+        has_monotonic_ns: 0,
+        has_sequence: 0,
+        reserved: 0,
+        data_ptr: color_buf.as_ptr(),
+        data_len: 16,
+    };
+
+    unsafe {
+        let mut dst_words = [0_u16; 4];
+        let mut dst_floats = [0.0_f32; 4];
+        let mut dst_rgb = [0_u8; 12];
+        let huge_depth = OkDepthFrameView {
+            depth_len: usize::MAX,
+            ..u16_view
+        };
+        assert_eq!(
+            ok_depth_view_to_u16(&raw const huge_depth, dst_words.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_depth_view_to_f32(&raw const u16_view, dst_floats.as_mut_ptr(), usize::MAX),
+            OkStatus::InvalidArgument
+        );
+        let huge_color = OkColorFrameView {
+            data_len: (isize::MAX as usize) + 1,
+            ..cview
+        };
+        assert_eq!(
+            ok_color_view_to_rgb24(&raw const huge_color, dst_rgb.as_mut_ptr(), 12),
+            OkStatus::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn ffi_rejects_invalid_tags_and_clears_callbacks() {
+    let int_depth = [1000_u16, 1100, 1200, 1300];
+    let color_buf = [10_u8; 16];
+    let mut dst_words = [0_u16; 4];
+    let mut dst_rgb = [0_u8; 12];
+
+    unsafe {
+        // Invalid discriminants return InvalidArgument and zero out_source on failure.
+        let mut sentinel_src: *mut OkSource = ptr::dangling_mut::<OkSource>();
+        assert_eq!(
+            ok_source_create_mock(999, ptr::null(), ptr::null(), 0, 0, &raw mut sentinel_src),
+            OkStatus::InvalidArgument
+        );
+        assert!(sentinel_src.is_null());
+
+        let invalid_color = OkColorFrameView {
+            format: 99,
+            width: 2,
+            height: 2,
+            device_ticks: 0,
+            monotonic_ns: 0,
+            sequence: 0,
+            has_monotonic_ns: 0,
+            has_sequence: 0,
+            reserved: 0,
+            data_ptr: color_buf.as_ptr(),
+            data_len: 16,
+        };
+        assert_eq!(
+            ok_color_view_to_rgba8(&raw const invalid_color, dst_rgb.as_mut_ptr(), 12),
+            OkStatus::InvalidArgument
+        );
+        let invalid_depth = OkDepthFrameView {
+            depth_format: 99,
+            ir_format: OK_IR_NONE,
+            width: 2,
+            height: 2,
+            device_ticks: 0,
+            monotonic_ns: 0,
+            sequence: 0,
+            has_monotonic_ns: 0,
+            has_sequence: 0,
+            reserved: 0,
+            depth_ptr: int_depth.as_ptr().cast::<c_void>(),
+            depth_len: 4,
+            ir_ptr: ptr::null(),
+            ir_len: 0,
+        };
+        assert_eq!(
+            ok_depth_view_to_u16(&raw const invalid_depth, dst_words.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+
+        // Clearing callbacks stops further invocation cleanly.
+        let mut src: *mut OkSource = ptr::null_mut();
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V1,
+                c"clear-cb".as_ptr(),
+                ptr::null(),
+                2,
+                2,
+                &raw mut src
+            ),
+            OkStatus::Ok
+        );
+        let state = UnsafeCell::new(CaptureState::default());
+        assert_eq!(
+            ok_source_set_depth_callback(src, Some(on_depth_frame), state.get().cast::<c_void>()),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_start(src), OkStatus::Ok);
+        assert_eq!(
+            ok_mock_push_depth_u16(src, 2, 2, int_depth.as_ptr(), 4, ptr::null(), 0, 1),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        assert_eq!((*state.get()).frames, 1);
+
+        assert_eq!(
+            ok_source_set_depth_callback(src, None, ptr::null_mut()),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_source_set_color_callback(src, None, ptr::null_mut()),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_mock_push_depth_u16(src, 2, 2, int_depth.as_ptr(), 4, ptr::null(), 0, 2),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        assert_eq!((*state.get()).frames, 1);
+
+        ok_source_destroy(src);
+    }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "openkinect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Unified Rust facade over Kinect v1 (freenect) and Kinect v2 (freenect2)"
+keywords = ["kinect", "openkinect", "depth", "usb", "hardware"]
+categories = ["hardware-support", "multimedia::video"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["v1", "v2", "rusb"]
+v1 = ["dep:freenect"]
+v2 = ["dep:freenect2"]
+rusb = ["freenect?/rusb", "freenect2?/rusb"]
+nusb = ["freenect?/nusb", "freenect2?/nusb"]
+wgpu = ["freenect2?/wgpu"]
+
+[dependencies]
+freenect = { version = "0.1.0", path = "../freenect", optional = true, default-features = false }
+freenect2 = { version = "0.1.0", path = "../freenect2", optional = true, default-features = false }
+thiserror = "2"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "facade_bench"
+harness = false

@@ -1,0 +1,10 @@
+# udev rules for Microsoft Kinect v2 (Xbox One Kinect & Kinect for Windows v2)
+# Install to /etc/udev/rules.d/90-kinect2.rules and run:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Kinect v2 (Retail / K4W v2)
+SUBSYSTEM=="usb", ATTR{idVendor}=="045e", ATTR{idProduct}=="02c4", MODE="0666", TAG+="uaccess"
+# Kinect v2 (Developer Preview)
+SUBSYSTEM=="usb", ATTR{idVendor}=="045e", ATTR{idProduct}=="02d8", MODE="0666", TAG+="uaccess"
+# Kinect v2 (Alternate PID)
+SUBSYSTEM=="usb", ATTR{idVendor}=="045e", ATTR{idProduct}=="02d9", MODE="0666", TAG+="uaccess"

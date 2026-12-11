@@ -1,0 +1,38 @@
+name: Hardware Compatibility Report
+description: Report live-sensor test results on a Kinect model, OS, USB controller, or GPU
+labels: ["hardware"]
+body:
+  - type: dropdown
+    id: sensor
+    attributes:
+      label: Kinect Model
+      options:
+        - Kinect v1 Model 1414 (045e:02ae)
+        - Kinect v1 Model 1473
+        - Kinect for Windows v1 (045e:02bf)
+        - Kinect v2 (045e:02c4)
+        - Kinect v2 Preview (045e:02d8)
+        - Dual Kinect v1 + v2
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: OS, USB Host Controller, and GPU
+      placeholder: "e.g., macOS 15 arm64 / Windows 11 / Arch Linux, Intel xHCI, AMD RADV"
+    validations:
+      required: true
+  - type: input
+    id: backend
+    attributes:
+      label: Backend & Compute Mode
+      placeholder: "e.g., rusb + cpu, nusb + wgpu, rusb + kde"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Observed Results
+      description: Include smoke example output (FPS, dropped frames, errors, firmware version).
+    validations:
+      required: true

@@ -1,0 +1,11 @@
+prefix=@OPENKINECT_FFI_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@OPENKINECT_FFI_PC_LIBDIR@
+includedir=@OPENKINECT_FFI_PC_INCLUDEDIR@
+
+Name: openkinect-ffi
+Description: C11 and C++20 FFI bindings for openkinect (Kinect v1 and v2)
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lopenkinect_ffi
+Libs.private: @OPENKINECT_FFI_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}
