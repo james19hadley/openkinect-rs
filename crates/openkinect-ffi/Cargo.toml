@@ -25,7 +25,7 @@ nusb = ["openkinect/nusb"]
 wgpu = ["openkinect/wgpu"]
 
 [dependencies]
-openkinect = { version = "0.1.0", path = "../openkinect", default-features = false }
+openkinect = { version = "0.1.1", path = "../openkinect", default-features = false }
 
 [lints]
 workspace = true

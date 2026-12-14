@@ -1,0 +1,20 @@
+openkinect-rs
+Copyright 2026 James Hadley and openkinect-rs contributors
+
+This product includes software developed for the openkinect-rs project
+(https://github.com/james19hadley/openkinect-rs), licensed under the
+Apache License, Version 2.0.
+
+This software is a Rust implementation and port derived from the wire
+protocols, calibration structures, registration algorithms, and
+Time-of-Flight depth processing pipelines of the OpenKinect projects:
+
+  - OpenKinect/libfreenect (v0.6.4)
+    https://github.com/OpenKinect/libfreenect
+    Copyright (c) OpenKinect contributors
+    Licensed under the Apache License, Version 2.0 (or GPL-2.0).
+
+  - OpenKinect/libfreenect2 (v0.2.1)
+    https://github.com/OpenKinect/libfreenect2
+    Copyright (c) OpenKinect contributors
+    Licensed under the Apache License, Version 2.0 (or GPL-2.0).

@@ -22,8 +22,8 @@ nusb = ["freenect?/nusb", "freenect2?/nusb"]
 wgpu = ["freenect2?/wgpu"]
 
 [dependencies]
-freenect = { version = "0.1.0", path = "../freenect", optional = true, default-features = false }
-freenect2 = { version = "0.1.0", path = "../freenect2", optional = true, default-features = false }
+freenect = { version = "0.1.1", path = "../freenect", optional = true, default-features = false }
+freenect2 = { version = "0.1.1", path = "../freenect2", optional = true, default-features = false }
 thiserror = "2"
 
 [lints]

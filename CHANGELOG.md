@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-14
+
+### Changed
+
+- Standardized workspace licensing to **Apache-2.0** (`LICENSE` + `NOTICE`) for full legal alignment with upstream `OpenKinect/libfreenect` and `OpenKinect/libfreenect2`, including per-crate `LICENSE` and `NOTICE` packaging and clean GitHub license detection.
+- Updated `openkinect-ffi` CMake / `pkg-config` version to `0.1.1`.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

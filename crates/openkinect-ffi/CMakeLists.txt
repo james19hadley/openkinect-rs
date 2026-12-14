@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(openkinect_ffi
-    VERSION 0.1.0
+    VERSION 0.1.1
     DESCRIPTION "C11 and C++20 FFI bindings for openkinect (Kinect v1 and v2)"
     LANGUAGES C CXX
 )

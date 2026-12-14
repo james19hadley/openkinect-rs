@@ -1,7 +1,9 @@
 # openkinect-rs
 
 [![CI](https://github.com/james19hadley/openkinect-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/james19hadley/openkinect-rs/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-APACHE)
+[![crates.io](https://img.shields.io/crates/v/openkinect.svg)](https://crates.io/crates/openkinect)
+[![docs.rs](https://docs.rs/openkinect/badge.svg)](https://docs.rs/openkinect)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![MSRV: 1.88](https://img.shields.io/badge/rustc-1.88%2B-orange.svg)](Cargo.toml)
 
 High-performance Rust drivers for **Kinect v1** (`OpenKinect/libfreenect` v0.6.4) and **Kinect v2** (`OpenKinect/libfreenect2` v0.2.1), plus a unified zero-copy facade (`openkinect`) and C11/C++20 FFI (`openkinect-ffi`).
@@ -210,9 +212,6 @@ With fused L1/L2 band-streaming SIMD ToF, vectorized Bayer/UYVY/registration, an
 
 ## License
 
-Dual-licensed under either of:
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)).
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
+See [NOTICE](NOTICE) for copyright and upstream OpenKinect (`libfreenect` / `libfreenect2`) attribution.
