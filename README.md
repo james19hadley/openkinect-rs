@@ -171,44 +171,21 @@ cargo run --release -p openkinect --no-default-features --features v1,v2,nusb,wg
 
 Supported `smoke_dual` flags: `--rusb`, `--nusb`, `--wgpu`, `--kde`, `--auto`, `--registered-v1`, `--undistort-v2`, `--registered-v2`, `--seconds <N>`.
 
-## Benchmarks
+## Performance
 
-Measured on Linux (`Ubuntu 24.04 x86_64`, Intel Core i5-7500T 4c/4t @ 2.70 GHz, NVIDIA GeForce GTX 1050 Vulkan, Kinect v1 Model `1414` + Kinect v2 `045e:02c4`):
+Designed for zero per-frame heap allocations across the 30 FPS hot path, with fused L1/L2 band-streaming SIMD Time-of-Flight math, vectorized Bayer/UYVY/registration kernels, decoupled lock-free triple-buffered v2 registration, and optional WGSL compute pipelines:
 
-### Simultaneous Dual-Sensor Live Capture (`openkinect` v1 + v2, Registered Depth + Color, 10s)
+- **CPU ToF (~5× faster than C++ `libfreenect2`):** sustains full **30 FPS** live Kinect v2 depth + 1080p RGB capture on CPU alone (where upstream C++ `Protonect cpu` drops to ~6 FPS on a 4-core x86_64 host), reaching **100–170 FPS** offline (`SSE2` / `AVX2`).
+- **GPU ToF & Registration (`wgpu`):** sub-2 ms WGSL compute depth processing (`>500 FPS` offline on entry-level Vulkan GPUs), with double-buffered pipelined readback (`submit_and_collect`) and fused single-submission GPU registration (`WgpuRegistration`).
+- **Dual-sensor capture without a GPU:** simultaneous registered Kinect v1 + Kinect v2 streaming locks to **30 FPS** across all four streams even in CPU-only mode.
+- **Differential parity:** exact (`0` diff) vs C `libfreenect` (v1 LUT/registration/Bayer/unpack) and C++ `Registration::apply`, and `<= 4.2e-5 mm` depth RMSE vs C++ `libfreenect2` CPU ToF.
 
-With fused L1/L2 band-streaming SIMD ToF, vectorized Bayer/UYVY/registration, and decoupled lock-free triple-buffered v2 registration, **even CPU-only dual capture locks to ~30 FPS on a 4-core i5-7500T**:
+Run the Criterion benchmarks on your own hardware:
 
-| Config (`--registered-v1 --registered-v2`) | Steady FPS (`v1d / v1c / v2d / v2c`) | CPU Usage (of 400%) | RSS | Notes |
-|---|---:|---:|---:|---|
-| `rusb + wgpu` (GPU ToF) | `30.30 / 30.20 / 29.90 / 29.00` | `96.6%` | `337 MiB` | GTX 1050 Vulkan, 0 errors |
-| `nusb + wgpu` (GPU ToF) | `29.90 / 29.90 / 29.90 / 29.10` | `100.8%` | `308 MiB` | Pure-Rust `nusb` + `usbdevfs` iso |
-| `rusb + cpu` (`target-cpu=native` AVX2) | `30.19 / 30.19 / 29.89 / 28.99` | `157.4%` | `134 MiB` | Zero GPU required |
-| `rusb + cpu` (portable SSE2 release) | `30.30 / 30.10 / 29.80 / 29.10` | `200.0%` | `134 MiB` | Default `cargo build --release` |
-
-### Single-Sensor Kinect v2 Live Capture vs Upstream C++ `libfreenect2` (`Protonect`)
-
-| Implementation | Depth FPS | RGB FPS | Notes |
-|---|---:|---:|---|
-| Rust `freenect2` (`rusb + wgpu`, 150f) | `29.73` | `28.58` | `0` skipped, `0` seq gaps |
-| Rust `freenect2` (`nusb + wgpu`, 150f) | `28.68` | `26.89` | Pure-Rust `nusb`, `0` skipped |
-| Rust `freenect2` (`rusb + cpu`, 150f) | `29.60` | `28.28` | **~4.9× faster** than C++ `Protonect cpu` |
-| Rust `freenect2` (`nusb + cpu`, 150f) | `28.34` | `25.92` | Pure-Rust `nusb`, `0` errors |
-| Rust `freenect2` (`rusb + kde`, 90f) | `15.97` | `25.91` | `>4.5 m` 3-frequency KDE unwrapping (`30.9 FPS` offline) |
-| C++ `Protonect cpu -noviewer` | `6.00` | `6.00` (synced) | `148.7%` CPU, `102.5 MiB` RSS |
-| C++ `Protonect cl -noviewer` | `30.13` | `30.13` | `88.6%` CPU, `204.0 MiB` RSS |
-
-### Offline Kernel Throughput (i5-7500T / GTX 1050)
-
-| Kernel | Latency | Throughput | Notes |
-|---|---:|---:|---|
-| `freenect2` CPU ToF (`default` SSE2, full filters) | `8.46–9.92 ms` | `101–118 FPS` | `0.000` IR diff, `<= 4.2e-5 mm` depth RMSE vs C++ |
-| `freenect2` CPU ToF (`target-cpu=native` AVX2) | `5.88 ms` | `170.1 FPS` | Zero heap allocations |
-| `freenect2` GPU ToF (`WgpuDepthPacketProcessor`, sync) | `1.96 ms` | `510.6 FPS` | GTX 1050 Vulkan; double-buffered `submit_and_collect` & GPU-resident `WgpuRegistration` also available |
-| `freenect2` CPU KDE ToF (`>4.5 m`) | `32.3 ms` | `30.9 FPS` | 3-frequency KDE phase unwrapping |
-| `freenect2` CPU `Registration::apply` (filtered / unfiltered) | `3.66 / 1.32 ms` | `273 / 758 FPS` | Exact `0` BGRX byte diffs vs C++ |
-| `freenect2` 1080p JPEG decode (`zune-jpeg`, real frame) | `10.55 ms` | `94.8 FPS` | Real Kinect v2 1080p YUV422 DRI JPEG |
-| `freenect` v1 MM LUT + `Registration` | — | exact | `0` `u16` / byte diffs vs C `libfreenect` |
+```bash
+cargo bench --workspace
+RUSTFLAGS="-C target-cpu=native" cargo bench -p freenect2 --all-features
+```
 
 ## License
 
