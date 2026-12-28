@@ -4,6 +4,18 @@ All notable changes to `openkinect-rs` (`freenect`, `freenect2`, `openkinect`, `
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-28
+
+### Fixed
+- `freenect2` (`--features turbojpeg`, `libjpeg-turbo 2.1.5` on Ubuntu): moved pooled `turbojpeg::Decompressor` handles to `thread_local!`, discarded errored handles instead of recycling them into the pool (preventing handle poisoning after corrupt JPEGs while preserving zero-allocation steady-state), and mapped headerless `0×0` `read_header` dimensions to `Freenect2Error::JpegDecode` for parity with `zune-jpeg` and `libjpeg-turbo 3.x`.
+- Resolved Rust `1.101`/`1.102` Clippy lints (`as_chunks`, `f32::midpoint`, `assert_is_empty`, `items_after_test_module`) across `freenect2` and `openkinect`.
+- Disabled GCC 15 implicit FMA contraction (`-ffp-contract=off`) in differential C++ oracle builds.
+
+### Added
+- Counting-allocator steady-state `zero_alloc` enforcement integration tests across `freenect`, `freenect2`, and `openkinect` (run in both debug and `--release` in CI).
+- Automated Linux `Differential C/C++ Oracles` CI job (`OPENKINECT_REQUIRE_ORACLES=1`, running `c_parity` 4/4 + `cpp_parity` `wgpu` 20/20 + `turbojpeg,wgpu` 20/20).
+- Expanded adversarial parser/DRI-JPEG/lifecycle/FFI fuzz & edge-case test suites (`90.38%` non-hardware line coverage across the workspace).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

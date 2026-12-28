@@ -26,7 +26,7 @@ wgpu = ["openkinect/wgpu"]
 turbojpeg = ["openkinect/turbojpeg"]
 
 [dependencies]
-openkinect = { version = "0.2.0", path = "../openkinect", default-features = false }
+openkinect = { version = "0.2.1", path = "../openkinect", default-features = false }
 
 [lints]
 workspace = true

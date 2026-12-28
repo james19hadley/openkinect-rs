@@ -23,8 +23,8 @@ wgpu = ["freenect2?/wgpu"]
 turbojpeg = ["freenect2?/turbojpeg"]
 
 [dependencies]
-freenect = { version = "0.2.0", path = "../freenect", optional = true, default-features = false }
-freenect2 = { version = "0.2.0", path = "../freenect2", optional = true, default-features = false }
+freenect = { version = "0.2.1", path = "../freenect", optional = true, default-features = false }
+freenect2 = { version = "0.2.1", path = "../freenect2", optional = true, default-features = false }
 pulp = { version = "0.22", features = ["x86-v4"] }
 thiserror = "2"
 
