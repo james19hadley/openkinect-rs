@@ -191,6 +191,7 @@ static TURBOJPEG_POOL: Mutex<Vec<turbojpeg::Decompressor>> = Mutex::new(Vec::new
 #[cfg(feature = "turbojpeg")]
 struct TurboDecompressorGuard {
     decompressor: Option<turbojpeg::Decompressor>,
+    clean: bool,
 }
 
 #[cfg(feature = "turbojpeg")]
@@ -210,6 +211,7 @@ impl TurboDecompressorGuard {
         };
         Ok(Self {
             decompressor: Some(dec),
+            clean: false,
         })
     }
 
@@ -220,11 +222,21 @@ impl TurboDecompressorGuard {
                 reason: "turbojpeg decompressor unavailable".to_owned(),
             })
     }
+
+    /// Mark the decompressor as healthy so [`Drop`] returns it to [`TURBOJPEG_POOL`].
+    /// Handles that encountered a corrupt JPEG or header error are discarded instead of
+    /// recycled, preventing error-state poisoning in `libjpeg-turbo` 2.x.
+    fn mark_clean(&mut self) {
+        self.clean = true;
+    }
 }
 
 #[cfg(feature = "turbojpeg")]
 impl Drop for TurboDecompressorGuard {
     fn drop(&mut self) {
+        if !self.clean {
+            return;
+        }
         if let Some(dec) = self.decompressor.take() {
             let mut pool = TURBOJPEG_POOL
                 .lock()
@@ -268,7 +280,9 @@ fn decode_rgb_jpeg_single_threaded(
     dec.decompress(jpeg, image)
         .map_err(|err| Freenect2Error::JpegDecode {
             reason: err.to_string(),
-        })
+        })?;
+    guard.mark_clean();
+    Ok(())
 }
 
 #[cfg(any(not(feature = "turbojpeg"), test))]

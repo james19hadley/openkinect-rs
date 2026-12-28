@@ -1135,6 +1135,10 @@ fn fuzz_synthetic_dri_1080p_jpegs_mutations_and_bgrx_rgba_consistency() {
         }
         assert_bgrx_rgba_consistent("mut_hdr", &mutated, &mut bgrx, &mut rgba);
     }
+
+    // 4. Pooled decompressor handles must never stay poisoned after corrupt JPEG errors.
+    assert!(decode_rgb_jpeg_into(&dri50, &mut bgrx).is_ok());
+    assert!(decode_rgb_jpeg_rgba_into(&dri50, &mut rgba).is_ok());
 }
 
 #[test]
