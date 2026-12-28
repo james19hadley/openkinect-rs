@@ -161,12 +161,64 @@ jobs:
           cargo test --workspace --no-default-features
           OPENKINECT_REQUIRE_GPU=1 cargo test --workspace --all-features
 
+      - name: Test steady-state zero-alloc in release mode
+        run: OPENKINECT_REQUIRE_GPU=1 cargo test --release --workspace --all-features --test zero_alloc
+
       - name: Test feature subsets (nusb, wgpu, turbojpeg)
         run: |
           cargo test -p freenect2 --no-default-features --features turbojpeg
           cargo test -p openkinect --no-default-features --features v1,nusb
           cargo test -p openkinect --no-default-features --features v2,nusb,wgpu
           OPENKINECT_REQUIRE_GPU=1 cargo test -p openkinect --no-default-features --features v2,nusb,wgpu,turbojpeg
+
+  differential-oracles:
+    name: Differential C/C++ Oracles (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools, libusb, libturbojpeg, and Mesa Vulkan software ICD
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev libturbojpeg0-dev pkg-config mesa-vulkan-drivers cmake g++
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clone pinned upstream OpenKinect references
+        run: |
+          git clone --depth 1 --branch v0.7.5 https://github.com/OpenKinect/libfreenect.git reference/libfreenect
+          git clone --depth 1 --branch v0.2.1 https://github.com/OpenKinect/libfreenect2.git reference/libfreenect2
+
+      - name: Build upstream libfreenect2 (minimal CPU + TurboJPEG)
+        run: |
+          cmake -S reference/libfreenect2 -B reference/build-libfreenect2 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_CXX11=ON \
+            -DENABLE_OPENCL=OFF \
+            -DENABLE_OPENGL=OFF \
+            -DENABLE_VAAPI=OFF \
+            -DENABLE_CUDA=OFF \
+            -DENABLE_TEGRAJPEG=OFF \
+            -DENABLE_PROFILING=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_OPENNI2_DRIVER=OFF
+          cmake --build reference/build-libfreenect2 --parallel
+
+      - name: Run freenect C differential parity tests (4/4)
+        env:
+          OPENKINECT_REQUIRE_ORACLES: "1"
+          OPENKINECT_REQUIRE_GPU: "1"
+        run: cargo test -p freenect --test c_parity -- --nocapture
+
+      - name: Run freenect2 C++ differential parity tests (wgpu, 20/20)
+        env:
+          OPENKINECT_REQUIRE_ORACLES: "1"
+          OPENKINECT_REQUIRE_GPU: "1"
+        run: cargo test -p freenect2 --features wgpu --test cpp_parity -- --nocapture
+
+      - name: Run freenect2 C++ differential parity tests (turbojpeg + wgpu, 20/20)
+        env:
+          OPENKINECT_REQUIRE_ORACLES: "1"
+          OPENKINECT_REQUIRE_GPU: "1"
+        run: cargo test -p freenect2 --features turbojpeg,wgpu --test cpp_parity -- --nocapture
 
   package-dry-run:
     name: Crates.io Packaging Dry-Run

@@ -1188,8 +1188,10 @@ impl Registration {
             fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
                 for (&yf, (u_row, p_row)) in self.y_fac.iter().zip(
                     self.undistorted
-                        .chunks_exact(DEPTH_WIDTH)
-                        .zip(self.points_out.chunks_exact_mut(DEPTH_WIDTH)),
+                        .as_chunks::<DEPTH_WIDTH>()
+                        .0
+                        .iter()
+                        .zip(self.points_out.as_chunks_mut::<DEPTH_WIDTH>().0.iter_mut()),
                 ) {
                     for ((&xf, &raw_d), dst) in
                         self.x_fac.iter().zip(u_row.iter()).zip(p_row.iter_mut())
@@ -1252,12 +1254,16 @@ impl Registration {
             fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
                 for (&yf, ((u_row, r_row), (p_row, c_row))) in self.y_fac.iter().zip(
                     self.undistorted
-                        .chunks_exact(DEPTH_WIDTH)
-                        .zip(self.reg_chunks.chunks_exact(DEPTH_WIDTH))
+                        .as_chunks::<DEPTH_WIDTH>()
+                        .0
+                        .iter()
+                        .zip(self.reg_chunks.as_chunks::<DEPTH_WIDTH>().0.iter())
                         .zip(
                             self.points_out
-                                .chunks_exact_mut(DEPTH_WIDTH)
-                                .zip(self.colors_out.chunks_exact_mut(DEPTH_WIDTH)),
+                                .as_chunks_mut::<DEPTH_WIDTH>()
+                                .0
+                                .iter_mut()
+                                .zip(self.colors_out.as_chunks_mut::<DEPTH_WIDTH>().0.iter_mut()),
                         ),
                 ) {
                     for (((&xf, &raw_d), &px_c), (dst_p, dst_c)) in self

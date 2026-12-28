@@ -225,7 +225,7 @@ pub(super) fn build_fourier_plan(p_min: f32, p_max: f32, sigma_sqr: f32) -> Opti
         k_max,
         p_min,
         p_max,
-        p_mid: 0.5_f32 * (p_min + p_max),
+        p_mid: f32::midpoint(p_min, p_max),
         d_cut: d_cut as f32,
         w0: w0 as f32,
         c0: c0 as f32,

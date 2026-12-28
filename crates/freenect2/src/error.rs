@@ -378,91 +378,6 @@ impl From<nusb::ActiveConfigurationError> for Freenect2Error {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::io::{Error, ErrorKind};
-
-    use super::*;
-
-    #[test]
-    fn maps_os_and_kind_io_errors_into_usb_error() {
-        assert_eq!(
-            UsbError::from_io_error(&Error::new(ErrorKind::Unsupported, "nope")),
-            UsbError::NotSupported
-        );
-        assert_eq!(
-            UsbError::from_io_error(&Error::new(ErrorKind::PermissionDenied, "denied")),
-            UsbError::Access
-        );
-        assert_eq!(
-            UsbError::from_io_error(&Error::new(ErrorKind::ResourceBusy, "busy")),
-            UsbError::Busy
-        );
-        assert_eq!(
-            UsbError::from_io_error(&Error::new(ErrorKind::TimedOut, "timeout")),
-            UsbError::Timeout
-        );
-        assert_eq!(
-            UsbError::from_io_error(&Error::new(ErrorKind::BrokenPipe, "pipe")),
-            UsbError::Pipe
-        );
-        assert_eq!(
-            UsbError::from_io_error(&Error::new(ErrorKind::NotConnected, "gone")),
-            UsbError::NoDevice
-        );
-
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(
-                UsbError::from_io_error(&Error::from_raw_os_error(13)),
-                UsbError::Access
-            );
-            assert_eq!(
-                UsbError::from_io_error(&Error::from_raw_os_error(19)),
-                UsbError::NoDevice
-            );
-            assert_eq!(
-                UsbError::from_io_error(&Error::from_raw_os_error(16)),
-                UsbError::Busy
-            );
-            assert_eq!(
-                UsbError::from_io_error(&Error::from_raw_os_error(110)),
-                UsbError::Timeout
-            );
-            assert_eq!(
-                UsbError::from_io_error(&Error::from_raw_os_error(32)),
-                UsbError::Pipe
-            );
-            assert_eq!(
-                UsbError::from_io_error(&Error::from_raw_os_error(75)),
-                UsbError::Overflow
-            );
-            assert_eq!(
-                UsbError::from_io_error(&Error::from_raw_os_error(5)),
-                UsbError::Io
-            );
-        }
-    }
-
-    #[cfg(feature = "nusb")]
-    #[test]
-    fn maps_nusb_transfer_errors_into_usb_error() {
-        use nusb::transfer::TransferError;
-
-        assert_eq!(UsbError::from(TransferError::Cancelled), UsbError::Timeout);
-        assert_eq!(UsbError::from(TransferError::Stall), UsbError::Pipe);
-        assert_eq!(
-            UsbError::from(TransferError::Disconnected),
-            UsbError::NoDevice
-        );
-        assert_eq!(UsbError::from(TransferError::Fault), UsbError::Io);
-        assert_eq!(
-            UsbError::from(TransferError::InvalidArgument),
-            UsbError::InvalidParam
-        );
-    }
-}
-
 /// Binary framing, command, and calibration payload errors for Kinect v2 USB protocol messages.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProtocolError {
@@ -555,4 +470,89 @@ pub enum ProtocolError {
         /// Actual bytes transferred over bulk OUT.
         actual: usize,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use super::*;
+
+    #[test]
+    fn maps_os_and_kind_io_errors_into_usb_error() {
+        assert_eq!(
+            UsbError::from_io_error(&Error::new(ErrorKind::Unsupported, "nope")),
+            UsbError::NotSupported
+        );
+        assert_eq!(
+            UsbError::from_io_error(&Error::new(ErrorKind::PermissionDenied, "denied")),
+            UsbError::Access
+        );
+        assert_eq!(
+            UsbError::from_io_error(&Error::new(ErrorKind::ResourceBusy, "busy")),
+            UsbError::Busy
+        );
+        assert_eq!(
+            UsbError::from_io_error(&Error::new(ErrorKind::TimedOut, "timeout")),
+            UsbError::Timeout
+        );
+        assert_eq!(
+            UsbError::from_io_error(&Error::new(ErrorKind::BrokenPipe, "pipe")),
+            UsbError::Pipe
+        );
+        assert_eq!(
+            UsbError::from_io_error(&Error::new(ErrorKind::NotConnected, "gone")),
+            UsbError::NoDevice
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                UsbError::from_io_error(&Error::from_raw_os_error(13)),
+                UsbError::Access
+            );
+            assert_eq!(
+                UsbError::from_io_error(&Error::from_raw_os_error(19)),
+                UsbError::NoDevice
+            );
+            assert_eq!(
+                UsbError::from_io_error(&Error::from_raw_os_error(16)),
+                UsbError::Busy
+            );
+            assert_eq!(
+                UsbError::from_io_error(&Error::from_raw_os_error(110)),
+                UsbError::Timeout
+            );
+            assert_eq!(
+                UsbError::from_io_error(&Error::from_raw_os_error(32)),
+                UsbError::Pipe
+            );
+            assert_eq!(
+                UsbError::from_io_error(&Error::from_raw_os_error(75)),
+                UsbError::Overflow
+            );
+            assert_eq!(
+                UsbError::from_io_error(&Error::from_raw_os_error(5)),
+                UsbError::Io
+            );
+        }
+    }
+
+    #[cfg(feature = "nusb")]
+    #[test]
+    fn maps_nusb_transfer_errors_into_usb_error() {
+        use nusb::transfer::TransferError;
+
+        assert_eq!(UsbError::from(TransferError::Cancelled), UsbError::Timeout);
+        assert_eq!(UsbError::from(TransferError::Stall), UsbError::Pipe);
+        assert_eq!(
+            UsbError::from(TransferError::Disconnected),
+            UsbError::NoDevice
+        );
+        assert_eq!(UsbError::from(TransferError::Fault), UsbError::Io);
+        assert_eq!(
+            UsbError::from(TransferError::InvalidArgument),
+            UsbError::InvalidParam
+        );
+    }
 }

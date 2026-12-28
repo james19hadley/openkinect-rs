@@ -59,6 +59,10 @@ struct COracle {
     stdout: BufReader<ChildStdout>,
 }
 
+fn require_oracles() -> bool {
+    std::env::var("OPENKINECT_REQUIRE_ORACLES").as_deref() == Ok("1")
+}
+
 fn oracle_binary_path() -> Result<Option<&'static PathBuf>, Box<dyn std::error::Error>> {
     static BIN_PATH: OnceLock<Result<Option<PathBuf>, String>> = OnceLock::new();
     let res = BIN_PATH.get_or_init(|| {
@@ -71,10 +75,17 @@ fn oracle_binary_path() -> Result<Option<&'static PathBuf>, Box<dyn std::error::
         let reg_c = ref_dir.join("src/registration.c");
         let header_h = ref_dir.join("include/libfreenect.h");
         if !cameras_c.exists() || !reg_c.exists() || !header_h.exists() {
-            eprintln!(
-                "SKIP freenect C parity tests: reference/libfreenect sources not found at {}",
+            let msg = format!(
+                "reference/libfreenect sources not found at {} (expected src/cameras.c, src/registration.c, include/libfreenect.h)",
                 ref_dir.display()
             );
+            if require_oracles() {
+                return Err(format!(
+                    "C parity oracle required (OPENKINECT_REQUIRE_ORACLES=1), but {msg}. \
+                     Clone OpenKinect/libfreenect (v0.7.5) into reference/libfreenect or unset OPENKINECT_REQUIRE_ORACLES."
+                ));
+            }
+            eprintln!("SKIP freenect C parity tests: {msg}");
             return Ok(None);
         }
         let oracle_src = manifest_dir.join("tests/c_oracle.c");

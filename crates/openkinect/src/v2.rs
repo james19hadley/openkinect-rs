@@ -419,11 +419,9 @@ fn run_v2_reg_worker(
             let (depth_slice, has_registered_color) = if gpu_fused_reg {
                 // Fused WGPU already produced undistorted `work.depth` (+ optional occluded
                 // `work.cdm`); only gather registered BGRX when a color callback is active.
-                let has_color = if want_color && has_gpu_cdm {
-                    pipeline.gather_gpu_registered_color(&work.cdm, latest_color)
-                } else {
-                    false
-                };
+                let has_color = want_color
+                    && has_gpu_cdm
+                    && pipeline.gather_gpu_registered_color(&work.cdm, latest_color);
                 (work.depth.as_slice(), has_color)
             } else {
                 let Some(has_color) = pipeline.process_depth(&work.depth, want_color, latest_color)

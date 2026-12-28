@@ -378,12 +378,12 @@ fn wgpu_adversarial_prng_all_0xff_and_custom_phase_matches_cpu_within_contract()
     // Exercise the entire u16 p0 range [0, 65535] to verify compensated Cody-Waite cos/sin parity.
     let mut p0_resp = vec![0_u8; P0_TABLES_RESPONSE_SIZE];
     let mut state = 0x1234_5678_9ABC_DEF0_u64;
-    for chunk in p0_resp[32..].chunks_exact_mut(2) {
+    for chunk in p0_resp[32..].as_chunks_mut::<2>().0 {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         let v = u16::try_from((state >> 48) & 0xFFFF).unwrap_or(0);
-        chunk.copy_from_slice(&v.to_le_bytes());
+        *chunk = v.to_le_bytes();
     }
     let p0 = P0Tables::from_command_response(&p0_resp)?;
 

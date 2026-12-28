@@ -124,6 +124,10 @@ enum OracleBinaryState {
     Error(String),
 }
 
+fn require_oracles() -> bool {
+    std::env::var("OPENKINECT_REQUIRE_ORACLES").as_deref() == Ok("1")
+}
+
 fn compile_oracle(lib_mode: bool) -> OracleBinaryState {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let Some(root) = manifest_dir.parent().and_then(Path::parent) else {
@@ -135,14 +139,21 @@ fn compile_oracle(lib_mode: bool) -> OracleBinaryState {
         .join("include/libfreenect2/libfreenect2.hpp")
         .exists()
     {
-        return OracleBinaryState::MissingPrereq(
-            "reference/libfreenect2 is not present".to_owned(),
-        );
+        return OracleBinaryState::MissingPrereq(format!(
+            "reference/libfreenect2 is not present at {}",
+            ref_dir.display()
+        ));
     }
-    if !build_dir.exists() || (lib_mode && !build_dir.join("lib").exists()) {
-        return OracleBinaryState::MissingPrereq(
-            "reference/build-libfreenect2 is not present".to_owned(),
-        );
+    if !build_dir.exists()
+        || !build_dir.join("libfreenect2/config.h").exists()
+        || !build_dir.join("libfreenect2/export.h").exists()
+        || (lib_mode && !build_dir.join("lib").exists())
+    {
+        return OracleBinaryState::MissingPrereq(format!(
+            "reference/build-libfreenect2 is not present or incomplete at {} \
+             (expected generated libfreenect2/config.h, libfreenect2/export.h, and lib/)",
+            build_dir.display()
+        ));
     }
 
     let oracle_src = manifest_dir.join("tests/cpp_oracle.cpp");
@@ -208,6 +219,14 @@ impl CppOracle {
         match oracle_binary_state() {
             OracleBinaryState::Ready(path) => Ok(Some(Self::spawn_bin(path)?)),
             OracleBinaryState::MissingPrereq(reason) => {
+                if require_oracles() {
+                    return Err(format!(
+                        "C++ parity oracle required (OPENKINECT_REQUIRE_ORACLES=1) for {test_name}: {reason}. \
+                         Clone OpenKinect/libfreenect2 (v0.2.1) into reference/libfreenect2 and build into \
+                         reference/build-libfreenect2, or unset OPENKINECT_REQUIRE_ORACLES."
+                    )
+                    .into());
+                }
                 eprintln!("SKIP {test_name}: {reason}");
                 Ok(None)
             }
@@ -219,6 +238,14 @@ impl CppOracle {
         match lib_oracle_binary_state() {
             OracleBinaryState::Ready(path) => Ok(Some(Self::spawn_bin(path)?)),
             OracleBinaryState::MissingPrereq(reason) => {
+                if require_oracles() {
+                    return Err(format!(
+                        "C++ libfreenect2 parity oracle required (OPENKINECT_REQUIRE_ORACLES=1) for {test_name}: {reason}. \
+                         Clone OpenKinect/libfreenect2 (v0.2.1) into reference/libfreenect2 and build into \
+                         reference/build-libfreenect2, or unset OPENKINECT_REQUIRE_ORACLES."
+                    )
+                    .into());
+                }
                 eprintln!("SKIP {test_name}: {reason}");
                 Ok(None)
             }
@@ -1701,6 +1728,29 @@ fn json_f32(json: &str, key: &str) -> Result<f32, Box<dyn std::error::Error>> {
     Ok(val_f64 as f32)
 }
 
+fn synthetic_fallback_ir_intrinsics(meta_name: &str) -> IrCameraParams {
+    // Representative Kinect v2 factory IR intrinsics used when private `testdata/` is absent
+    // (for example, in the public OSS repository CI and crates.io tarballs).
+    let (df, dcx, dcy, dk1, dk2, dk3) = match meta_name {
+        "v2_charuco_rgb_5f.cdump.meta.json" => (1.25_f32, -1.4, 2.1, 0.004, -0.009, 0.005),
+        "v2_flat_depth_5f.cdump.meta.json" => (-0.85_f32, 1.8, -1.2, -0.003, 0.007, -0.004),
+        "v2_hands_moving_rgb_5f.cdump.meta.json" => (2.10_f32, 0.6, 1.5, 0.006, -0.012, 0.006),
+        "v2_static_flat_rgb_5f.cdump.meta.json" => (-1.50_f32, -0.9, -2.0, -0.005, 0.011, -0.005),
+        _ => (0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0),
+    };
+    IrCameraParams {
+        fx: 365.456 + df,
+        fy: 365.456 + df,
+        cx: 254.878 + dcx,
+        cy: 205.395 + dcy,
+        k1: 0.090_547_4 + dk1,
+        k2: -0.268_19 + dk2,
+        k3: 0.095_086_2 + dk3,
+        p1: 0.0,
+        p2: 0.0,
+    }
+}
+
 fn try_load_caldera_ir_intrinsics(
     test_name: &str,
     meta_name: &str,
@@ -1712,8 +1762,11 @@ fn try_load_caldera_ir_intrinsics(
         .ok_or("failed to locate workspace root")?;
     let path = root.join("testdata/caldera_kint/clips").join(meta_name);
     if !path.exists() {
-        eprintln!("SKIP {test_name}: {} not present", path.display());
-        return Ok(None);
+        eprintln!(
+            "NOTE {test_name}: optional {} not present; using representative Kinect v2 IR intrinsics",
+            path.display()
+        );
+        return Ok(Some(synthetic_fallback_ir_intrinsics(meta_name)));
     }
     let json = fs::read_to_string(path)?;
     let ir_start = json
@@ -2725,7 +2778,10 @@ fn try_load_caldera_sample_depth_f32(
     let path =
         root.join("testdata/caldera_kint/clips/sample_frames/v2_frame0_depth_512x424_u16le.bin");
     if !path.exists() {
-        eprintln!("SKIP {test_name}: {} not present", path.display());
+        eprintln!(
+            "NOTE {test_name}: optional {} not present; continuing with synthetic depth scene",
+            path.display()
+        );
         return Ok(None);
     }
     let raw = fs::read(path)?;
@@ -2910,9 +2966,9 @@ fn parity_registration_single_point_and_undistort() -> TestResult {
         "v2_static_flat_rgb_5f.cdump.meta.json",
     ];
     let color = realistic_color_params();
-    let Some(sample_depth) = try_load_caldera_sample_depth_f32(test_name)? else {
-        return Ok(());
-    };
+    let sample_depth = try_load_caldera_sample_depth_f32(test_name)?;
+    let synthetic_depth = build_occlusion_depth_and_color().0;
+    let undistort_depth = sample_depth.as_deref().unwrap_or(&synthetic_depth);
 
     let mut point_queries = Vec::new();
     for dy in [0_i32, 1, 105, 211, 212, 320, 422, 423] {
@@ -2953,9 +3009,9 @@ fn parity_registration_single_point_and_undistort() -> TestResult {
         assert!(x_stats.max_abs_err <= 1e-5);
         assert!(y_stats.max_abs_err <= 1e-5);
 
-        let c_undist = lib_oracle.reg_undistort(&sample_depth)?;
+        let c_undist = lib_oracle.reg_undistort(undistort_depth)?;
         let mut r_undist = vec![0.0_f32; DEPTH_PIXELS];
-        reg.undistort_depth(&sample_depth, &mut r_undist)?;
+        reg.undistort_depth(undistort_depth, &mut r_undist)?;
         let u_stats = compare_f32_slices(&format!("{name}.undistort_depth"), &r_undist, &c_undist)?;
         assert_eq!(u_stats.nan_inf_mismatches, 0);
         assert!(u_stats.max_abs_err <= 1e-5);
@@ -3073,30 +3129,28 @@ fn parity_registration_frame_apply_all_combinations() -> TestResult {
     color_edge.my_x0y0 = -0.38;
     color_edge.mx_x0y0 = 0.08;
 
-    let Some(sample_depth) = try_load_caldera_sample_depth_f32(test_name)? else {
-        return Ok(());
-    };
-    let sample_rgb = build_synthetic_1080p_bgrx(false);
+    let sample_depth = try_load_caldera_sample_depth_f32(test_name)?;
     let (occlusion_depth, occlusion_rgb) = build_occlusion_depth_and_color();
 
-    let scenes: [(&str, &ColorCameraParams, &[f32], &[u8]); 2] = [
-        (
+    if let Some(ref depth) = sample_depth {
+        let sample_rgb = build_synthetic_1080p_bgrx(false);
+        verify_registration_frame_scene(
+            &mut lib_oracle,
+            ir,
             "caldera_sample",
             &color_realistic,
-            &sample_depth,
+            depth,
             &sample_rgb,
-        ),
-        (
-            "occlusion_and_edge",
-            &color_edge,
-            &occlusion_depth,
-            &occlusion_rgb,
-        ),
-    ];
-
-    for (scene_name, color, depth, rgb) in scenes {
-        verify_registration_frame_scene(&mut lib_oracle, ir, scene_name, color, depth, rgb)?;
+        )?;
     }
+    verify_registration_frame_scene(
+        &mut lib_oracle,
+        ir,
+        "occlusion_and_edge",
+        &color_edge,
+        &occlusion_depth,
+        &occlusion_rgb,
+    )?;
 
     Ok(())
 }

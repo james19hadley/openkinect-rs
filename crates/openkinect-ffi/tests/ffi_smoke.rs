@@ -11,16 +11,18 @@ use std::ptr;
 
 use openkinect_ffi::{
     OK_COLOR_BGRX32, OK_COLOR_RAW, OK_COLOR_RGB24, OK_COLOR_RGBA8, OK_DEPTH_COMPUTE_AUTO,
-    OK_DEPTH_MM_F32, OK_DEPTH_MM_U16, OK_GENERATION_V1, OK_GENERATION_V2, OK_IR_F32, OK_IR_NONE,
-    OK_IR_U8, OK_IR_U16, OK_USB_DEFAULT, OkColorFrameView, OkDepthFrameView, OkDeviceInfo,
-    OkDimensions, OkIntrinsics, OkMetadata, OkOptions, OkSource, OkStatus, ok_clear_error,
-    ok_color_view_to_rgb24, ok_color_view_to_rgba8, ok_depth_view_ir_to_f32,
-    ok_depth_view_ir_to_u16, ok_depth_view_to_f32, ok_depth_view_to_u16, ok_depth_view_to_xyz,
-    ok_discover_devices, ok_host_monotonic_ns, ok_last_error, ok_mock_push_depth_f32,
-    ok_mock_push_depth_u16, ok_mock_push_frame_f32, ok_mock_push_frame_u16, ok_options_default,
-    ok_project_pixel_to_3d, ok_source_create_mock, ok_source_destroy, ok_source_is_streaming,
-    ok_source_metadata, ok_source_open_by_serial, ok_source_poll_events,
-    ok_source_set_color_callback, ok_source_set_depth_callback, ok_source_start, ok_source_stop,
+    OK_DEPTH_COMPUTE_CPU, OK_DEPTH_COMPUTE_KDE, OK_DEPTH_COMPUTE_WGPU, OK_DEPTH_MM_F32,
+    OK_DEPTH_MM_U16, OK_DEPTH_PACKED_U8, OK_GENERATION_V1, OK_GENERATION_V2, OK_IR_F32, OK_IR_NONE,
+    OK_IR_U8, OK_IR_U16, OK_USB_DEFAULT, OK_USB_NUSB, OK_USB_RUSB, OkColorFrameView,
+    OkDepthFrameView, OkDeviceInfo, OkDimensions, OkIntrinsics, OkMetadata, OkOptions, OkSource,
+    OkStatus, ok_clear_error, ok_color_view_to_rgb24, ok_color_view_to_rgba8,
+    ok_depth_view_ir_to_f32, ok_depth_view_ir_to_u16, ok_depth_view_to_f32, ok_depth_view_to_u16,
+    ok_depth_view_to_xyz, ok_discover_devices, ok_host_monotonic_ns, ok_last_error,
+    ok_mock_push_depth_f32, ok_mock_push_depth_u16, ok_mock_push_frame_f32, ok_mock_push_frame_u16,
+    ok_options_default, ok_project_pixel_to_3d, ok_source_create_mock, ok_source_destroy,
+    ok_source_is_streaming, ok_source_metadata, ok_source_open_by_index, ok_source_open_by_serial,
+    ok_source_open_default, ok_source_poll_events, ok_source_set_color_callback,
+    ok_source_set_depth_callback, ok_source_start, ok_source_stop,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1356,6 +1358,754 @@ fn ffi_rejects_invalid_tags_and_clears_callbacks() {
         assert_eq!(ok_source_poll_events(src, -1), OkStatus::Ok);
         assert_eq!((*state.get()).frames, 1);
 
+        ok_source_destroy(src);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ffi_options_exhaustive_v2_color_format_and_depth_bounds() {
+    let base = ok_options_default();
+    assert_eq!(base.v2_color_format, 0);
+
+    unsafe {
+        // Valid v2_color_format values: 0, OK_COLOR_BGRX32 (2), OK_COLOR_RGBA8 (4).
+        for valid_fmt in [
+            0_u8,
+            u8::try_from(OK_COLOR_BGRX32).unwrap_or(2),
+            u8::try_from(OK_COLOR_RGBA8).unwrap_or(4),
+        ] {
+            let opts = OkOptions {
+                v2_color_format: valid_fmt,
+                ..base
+            };
+            let mut src: *mut OkSource = ptr::null_mut();
+            let st = ok_source_open_by_serial(
+                OK_GENERATION_V2,
+                c"NONEXISTENT-FMT".as_ptr(),
+                &raw const opts,
+                &raw mut src,
+            );
+            assert!(matches!(
+                st,
+                OkStatus::DeviceNotFound | OkStatus::UnsupportedBackend | OkStatus::Driver
+            ));
+            assert!(src.is_null());
+        }
+
+        // Invalid v2_color_format values: 1, 3, 5, 255 -> always InvalidArgument.
+        for invalid_fmt in [1_u8, 3, 5, 255] {
+            let opts = OkOptions {
+                v2_color_format: invalid_fmt,
+                ..base
+            };
+            let mut sentinel: *mut OkSource = ptr::dangling_mut::<OkSource>();
+            assert_eq!(
+                ok_source_open_by_serial(
+                    OK_GENERATION_V2,
+                    c"NONEXISTENT-FMT".as_ptr(),
+                    &raw const opts,
+                    &raw mut sentinel,
+                ),
+                OkStatus::InvalidArgument
+            );
+            assert!(sentinel.is_null());
+        }
+
+        // Invalid usb_backend and depth_compute discriminants -> always InvalidArgument.
+        for bad_opts in [
+            OkOptions {
+                usb_backend: 99,
+                ..base
+            },
+            OkOptions {
+                depth_compute: 99,
+                ..base
+            },
+        ] {
+            let mut src: *mut OkSource = ptr::null_mut();
+            assert_eq!(
+                ok_source_open_by_index(OK_GENERATION_V2, 0, &raw const bad_opts, &raw mut src),
+                OkStatus::InvalidArgument
+            );
+            assert!(src.is_null());
+        }
+
+        // Valid usb_backend and depth_compute discriminants + NULL options (uses defaults).
+        for usb in [OK_USB_DEFAULT, OK_USB_RUSB, OK_USB_NUSB] {
+            for compute in [
+                OK_DEPTH_COMPUTE_CPU,
+                OK_DEPTH_COMPUTE_WGPU,
+                OK_DEPTH_COMPUTE_KDE,
+                OK_DEPTH_COMPUTE_AUTO,
+            ] {
+                let opts = OkOptions {
+                    usb_backend: usb,
+                    depth_compute: compute,
+                    ..base
+                };
+                let mut src: *mut OkSource = ptr::null_mut();
+                let st =
+                    ok_source_open_by_index(OK_GENERATION_V2, 999, &raw const opts, &raw mut src);
+                assert!(matches!(
+                    st,
+                    OkStatus::DeviceNotFound | OkStatus::UnsupportedBackend | OkStatus::Driver
+                ));
+            }
+        }
+        let mut src_default: *mut OkSource = ptr::null_mut();
+        let st_null_opts =
+            ok_source_open_by_index(OK_GENERATION_V1, 999, ptr::null(), &raw mut src_default);
+        assert!(matches!(
+            st_null_opts,
+            OkStatus::DeviceNotFound | OkStatus::UnsupportedBackend | OkStatus::Driver
+        ));
+        let st_open_def = ok_source_open_default(ptr::null(), &raw mut src_default);
+        assert!(matches!(
+            st_open_def,
+            OkStatus::DeviceNotFound | OkStatus::UnsupportedBackend | OkStatus::Driver
+        ));
+
+        // Invalid depth range bounds: NaN, Inf, -Inf, 0.0, negative, min >= max, and color conflict.
+        for bad_bounds in [
+            OkOptions {
+                min_depth_mm: f32::NAN,
+                ..base
+            },
+            OkOptions {
+                min_depth_mm: f32::INFINITY,
+                ..base
+            },
+            OkOptions {
+                min_depth_mm: f32::NEG_INFINITY,
+                ..base
+            },
+            OkOptions {
+                min_depth_mm: -1.0,
+                ..base
+            },
+            OkOptions {
+                min_depth_mm: 0.0,
+                ..base
+            },
+            OkOptions {
+                max_depth_mm: f32::NAN,
+                ..base
+            },
+            OkOptions {
+                max_depth_mm: f32::INFINITY,
+                ..base
+            },
+            OkOptions {
+                max_depth_mm: -10.0,
+                ..base
+            },
+            OkOptions {
+                min_depth_mm: 2000.0,
+                max_depth_mm: 2000.0,
+                ..base
+            },
+            OkOptions {
+                min_depth_mm: 4000.0,
+                max_depth_mm: 1000.0,
+                ..base
+            },
+            OkOptions {
+                enable_color: 0,
+                v2_register_color_to_depth: 1,
+                ..base
+            },
+        ] {
+            let mut src: *mut OkSource = ptr::null_mut();
+            let st = ok_source_open_by_serial(
+                OK_GENERATION_V2,
+                c"NONEXISTENT-BOUNDS".as_ptr(),
+                &raw const bad_bounds,
+                &raw mut src,
+            );
+            #[cfg(any(feature = "rusb", feature = "nusb"))]
+            assert_eq!(st, OkStatus::InvalidArgument);
+            #[cfg(not(any(feature = "rusb", feature = "nusb")))]
+            assert_eq!(st, OkStatus::UnsupportedBackend);
+            assert!(src.is_null());
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn ffi_null_pointer_checks_all_entrypoints() {
+    let valid_intr = OkIntrinsics {
+        fx: 365.0,
+        fy: 365.0,
+        cx: 255.5,
+        cy: 211.5,
+        ..OkIntrinsics::default()
+    };
+    let bad_intr = OkIntrinsics {
+        fx: f32::NAN,
+        ..valid_intr
+    };
+    let mut xyz = [0.0_f32; 3];
+    let mut meta = MaybeUninit::<OkMetadata>::uninit();
+    let mut count = 0_usize;
+    let mut out_u16 = [0_u16; 4];
+    let mut out_f32 = [0.0_f32; 4];
+    let mut out_xyz = [0.0_f32; 12];
+    let mut out_rgba = [0_u8; 16];
+    let mut out_rgb = [0_u8; 12];
+    let depth_u16 = [1000_u16; 4];
+    let depth_f32 = [1000.0_f32; 4];
+    let packed_u8 = [0xAA_u8; 8];
+    let color_bytes = [0x11_u8; 16];
+    let bad_utf8: [core::ffi::c_char; 2] = [-1, 0];
+
+    unsafe {
+        // Source open / create / destroy / metadata / lifecycle NULL checks.
+        assert_eq!(
+            ok_source_open_default(ptr::null(), ptr::null_mut()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_source_open_by_index(OK_GENERATION_V2, 0, ptr::null(), ptr::null_mut()),
+            OkStatus::NullPointer
+        );
+        let mut dummy: *mut OkSource = ptr::null_mut();
+        assert_eq!(
+            ok_source_open_by_index(99, 0, ptr::null(), &raw mut dummy),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_source_open_by_serial(
+                OK_GENERATION_V2,
+                c"x".as_ptr(),
+                ptr::null(),
+                ptr::null_mut()
+            ),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_source_open_by_serial(OK_GENERATION_V2, ptr::null(), ptr::null(), &raw mut dummy),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_source_open_by_serial(
+                OK_GENERATION_V2,
+                bad_utf8.as_ptr(),
+                ptr::null(),
+                &raw mut dummy
+            ),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V2,
+                ptr::null(),
+                ptr::null(),
+                640,
+                0,
+                &raw mut dummy
+            ),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V2,
+                bad_utf8.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                &raw mut dummy
+            ),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V2,
+                ptr::null(),
+                &raw const bad_intr,
+                0,
+                0,
+                &raw mut dummy
+            ),
+            OkStatus::InvalidIntrinsics
+        );
+        assert_eq!(
+            ok_source_metadata(ptr::null(), meta.as_mut_ptr()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_source_set_depth_callback(ptr::null_mut(), None, ptr::null_mut()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_source_set_color_callback(ptr::null_mut(), None, ptr::null_mut()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(ok_source_start(ptr::null_mut()), OkStatus::NullPointer);
+        assert_eq!(ok_source_stop(ptr::null_mut()), OkStatus::NullPointer);
+        assert_eq!(ok_source_is_streaming(ptr::null()), 0);
+        assert_eq!(
+            ok_source_poll_events(ptr::null_mut(), 0),
+            OkStatus::NullPointer
+        );
+
+        // Discovery NULL & invalid backend checks.
+        assert_eq!(
+            ok_discover_devices(OK_USB_DEFAULT, ptr::null_mut(), 0, ptr::null_mut()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_discover_devices(OK_USB_DEFAULT, ptr::null_mut(), 1, &raw mut count),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_discover_devices(99, ptr::null_mut(), 0, &raw mut count),
+            OkStatus::InvalidArgument
+        );
+        for usb in [OK_USB_DEFAULT, OK_USB_RUSB, OK_USB_NUSB] {
+            let st = ok_discover_devices(usb, ptr::null_mut(), 0, &raw mut count);
+            assert!(matches!(
+                st,
+                OkStatus::Ok | OkStatus::UnsupportedBackend | OkStatus::Driver
+            ));
+        }
+
+        // Projection NULL & invalid intrinsics checks.
+        assert_eq!(
+            ok_project_pixel_to_3d(ptr::null(), 0.0, 0.0, 1000.0, xyz.as_mut_ptr()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_project_pixel_to_3d(&raw const valid_intr, 0.0, 0.0, 1000.0, ptr::null_mut()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_project_pixel_to_3d(&raw const bad_intr, 0.0, 0.0, 1000.0, xyz.as_mut_ptr()),
+            OkStatus::InvalidIntrinsics
+        );
+
+        // Depth & color view helper NULL, PackedU8, and invalid ir_format checks.
+        assert_eq!(
+            ok_depth_view_to_f32(ptr::null(), out_f32.as_mut_ptr(), 4),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_depth_view_to_u16(ptr::null(), out_u16.as_mut_ptr(), 4),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_depth_view_ir_to_f32(ptr::null(), out_f32.as_mut_ptr(), 4),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_depth_view_ir_to_u16(ptr::null(), out_u16.as_mut_ptr(), 4),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_depth_view_to_xyz(ptr::null(), &raw const valid_intr, out_xyz.as_mut_ptr(), 12),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_color_view_to_rgba8(ptr::null(), out_rgba.as_mut_ptr(), 16),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_color_view_to_rgb24(ptr::null(), out_rgb.as_mut_ptr(), 12),
+            OkStatus::NullPointer
+        );
+
+        let packed_view = OkDepthFrameView {
+            depth_format: OK_DEPTH_PACKED_U8,
+            ir_format: 99,
+            width: 2,
+            height: 2,
+            device_ticks: 0,
+            monotonic_ns: 0,
+            sequence: 0,
+            has_monotonic_ns: 0,
+            has_sequence: 0,
+            reserved: 0,
+            depth_ptr: packed_u8.as_ptr().cast::<c_void>(),
+            depth_len: packed_u8.len(),
+            ir_ptr: packed_u8.as_ptr().cast::<c_void>(),
+            ir_len: 4,
+        };
+        assert_eq!(
+            ok_depth_view_to_f32(&raw const packed_view, out_f32.as_mut_ptr(), 4),
+            OkStatus::UnsupportedBackend
+        );
+        assert_eq!(
+            ok_depth_view_to_u16(&raw const packed_view, out_u16.as_mut_ptr(), 4),
+            OkStatus::UnsupportedBackend
+        );
+        assert_eq!(
+            ok_depth_view_to_xyz(
+                &raw const packed_view,
+                &raw const valid_intr,
+                out_xyz.as_mut_ptr(),
+                12
+            ),
+            OkStatus::UnsupportedBackend
+        );
+        assert_eq!(
+            ok_depth_view_ir_to_f32(&raw const packed_view, out_f32.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_depth_view_ir_to_u16(&raw const packed_view, out_u16.as_mut_ptr(), 4),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_depth_view_to_xyz(
+                &raw const packed_view,
+                ptr::null(),
+                out_xyz.as_mut_ptr(),
+                12
+            ),
+            OkStatus::NullPointer
+        );
+
+        // Mock push NULL / invalid argument / unsupported format edge cases.
+        assert_eq!(
+            ok_mock_push_depth_u16(
+                ptr::null_mut(),
+                2,
+                2,
+                depth_u16.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                0
+            ),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_mock_push_depth_f32(
+                ptr::null_mut(),
+                2,
+                2,
+                depth_f32.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                0
+            ),
+            OkStatus::NullPointer
+        );
+        let mut src: *mut OkSource = ptr::null_mut();
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V1,
+                ptr::null(),
+                ptr::null(),
+                0,
+                0,
+                &raw mut src
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_source_metadata(src, ptr::null_mut()),
+            OkStatus::NullPointer
+        );
+        assert_eq!(ok_source_metadata(src, meta.as_mut_ptr()), OkStatus::Ok);
+        let v1_meta = meta.assume_init();
+        assert_eq!(v1_meta.generation, OK_GENERATION_V1);
+        assert_eq!(
+            ok_mock_push_depth_u16(src, 2, 2, ptr::null(), 4, ptr::null(), 0, 0),
+            OkStatus::NullPointer
+        );
+        assert_eq!(
+            ok_mock_push_depth_u16(src, 0, 2, depth_u16.as_ptr(), 4, ptr::null(), 0, 0),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_mock_push_depth_u16(src, 2, 2, depth_u16.as_ptr(), 2, ptr::null(), 0, 0),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_mock_push_depth_u16(src, 2, 2, depth_u16.as_ptr(), 4, depth_u16.as_ptr(), 2, 0),
+            OkStatus::InvalidArgument
+        );
+        // `ok_mock_push_frame_u16` color edge cases: zero dims, RAW, invalid format, short bytes, NULL.
+        assert_eq!(
+            ok_mock_push_frame_u16(
+                src,
+                2,
+                2,
+                depth_u16.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                OK_COLOR_RGBA8,
+                0,
+                2,
+                color_bytes.as_ptr(),
+                16,
+                1,
+                0,
+                1
+            ),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_mock_push_frame_u16(
+                src,
+                2,
+                2,
+                depth_u16.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                OK_COLOR_RAW,
+                2,
+                2,
+                color_bytes.as_ptr(),
+                16,
+                1,
+                0,
+                1
+            ),
+            OkStatus::UnsupportedBackend
+        );
+        assert_eq!(
+            ok_mock_push_frame_u16(
+                src,
+                2,
+                2,
+                depth_u16.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                99,
+                2,
+                2,
+                color_bytes.as_ptr(),
+                16,
+                1,
+                0,
+                1
+            ),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_mock_push_frame_u16(
+                src,
+                2,
+                2,
+                depth_u16.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                OK_COLOR_RGBA8,
+                2,
+                2,
+                color_bytes.as_ptr(),
+                8,
+                1,
+                0,
+                1
+            ),
+            OkStatus::InvalidArgument
+        );
+        assert_eq!(
+            ok_mock_push_frame_f32(
+                src,
+                2,
+                2,
+                depth_f32.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                ptr::null(),
+                0,
+                1,
+                0,
+                1
+            ),
+            OkStatus::Ok
+        );
+        ok_source_destroy(src);
+    }
+}
+
+#[test]
+fn ffi_last_error_thread_isolation_and_status_codes() {
+    // Verify stable C-ABI status discriminant values including OK_STATUS_PANIC (-99).
+    assert_eq!(OkStatus::Ok as i32, 0);
+    assert_eq!(OkStatus::NullPointer as i32, -1);
+    assert_eq!(OkStatus::InvalidArgument as i32, -2);
+    assert_eq!(OkStatus::DeviceNotFound as i32, -3);
+    assert_eq!(OkStatus::UnsupportedBackend as i32, -4);
+    assert_eq!(OkStatus::InvalidState as i32, -5);
+    assert_eq!(OkStatus::InvalidIntrinsics as i32, -6);
+    assert_eq!(OkStatus::Driver as i32, -7);
+    assert_eq!(OkStatus::Panic as i32, -99);
+
+    unsafe {
+        ok_clear_error();
+        assert_eq!(CStr::from_ptr(ok_last_error()).to_bytes(), b"");
+
+        assert_eq!(ok_source_start(ptr::null_mut()), OkStatus::NullPointer);
+        let main_msg = CStr::from_ptr(ok_last_error())
+            .to_string_lossy()
+            .into_owned();
+        assert!(main_msg.contains("NULL"));
+
+        let handle = std::thread::spawn(|| {
+            // Worker thread has an isolated thread-local error slot starting empty.
+            let initial = CStr::from_ptr(ok_last_error()).to_bytes();
+            assert_eq!(initial, b"");
+
+            let mut cnt = 0_usize;
+            assert_eq!(
+                ok_discover_devices(99, ptr::null_mut(), 0, &raw mut cnt),
+                OkStatus::InvalidArgument
+            );
+            let worker_msg = CStr::from_ptr(ok_last_error())
+                .to_string_lossy()
+                .into_owned();
+            assert!(worker_msg.contains("OkUsbBackend"));
+
+            ok_clear_error();
+            assert_eq!(CStr::from_ptr(ok_last_error()).to_bytes(), b"");
+        });
+        assert!(handle.join().is_ok());
+
+        // Main thread's error message is untouched by the worker thread.
+        let main_after = CStr::from_ptr(ok_last_error())
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(main_after, main_msg);
+
+        ok_clear_error();
+        assert_eq!(CStr::from_ptr(ok_last_error()).to_bytes(), b"");
+    }
+}
+
+unsafe extern "C" fn swap_depth_cb_a(_view: *const OkDepthFrameView, ctx: *mut c_void) {
+    if !ctx.is_null() {
+        // SAFETY: Caller passes valid `&mut [usize; 2]` while polling synchronously.
+        let counts = unsafe { &mut *ctx.cast::<[usize; 2]>() };
+        counts[0] += 1;
+    }
+}
+
+unsafe extern "C" fn swap_depth_cb_b(_view: *const OkDepthFrameView, ctx: *mut c_void) {
+    if !ctx.is_null() {
+        // SAFETY: Caller passes valid `&mut [usize; 2]` while polling synchronously.
+        let counts = unsafe { &mut *ctx.cast::<[usize; 2]>() };
+        counts[1] += 1;
+    }
+}
+
+unsafe extern "C" fn swap_color_cb_rgba(view_ptr: *const OkColorFrameView, ctx: *mut c_void) {
+    if !view_ptr.is_null() && !ctx.is_null() {
+        // SAFETY: Valid pointers guaranteed by FFI callback contract.
+        let view = unsafe { &*view_ptr };
+        // SAFETY: Caller passes valid `&mut u32` while polling synchronously.
+        let last_fmt = unsafe { &mut *ctx.cast::<u32>() };
+        *last_fmt = view.format;
+    }
+}
+
+#[test]
+fn ffi_mock_lifecycle_double_stop_restart_and_callback_swap() {
+    let mut src: *mut OkSource = ptr::null_mut();
+    let depth_counts = UnsafeCell::new([0_usize; 2]);
+    let color_fmt = UnsafeCell::new(0_u32);
+    let depth_f32 = [1200.0_f32; 4];
+    let rgba_bytes = [1_u8, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+
+    unsafe {
+        assert_eq!(
+            ok_source_create_mock(
+                OK_GENERATION_V2,
+                c"lifecycle".as_ptr(),
+                ptr::null(),
+                2,
+                2,
+                &raw mut src
+            ),
+            OkStatus::Ok
+        );
+
+        // `stop` before `start` is Ok; `poll_events` before `start` is InvalidState.
+        assert_eq!(ok_source_stop(src), OkStatus::Ok);
+        assert_eq!(ok_source_poll_events(src, 0), OkStatus::InvalidState);
+
+        // `start` -> double `start` fails with InvalidState.
+        assert_eq!(ok_source_start(src), OkStatus::Ok);
+        assert_eq!(ok_source_start(src), OkStatus::InvalidState);
+
+        // Register callback A, push + poll -> A increments.
+        assert_eq!(
+            ok_source_set_depth_callback(
+                src,
+                Some(swap_depth_cb_a),
+                depth_counts.get().cast::<c_void>()
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_mock_push_depth_f32(src, 2, 2, depth_f32.as_ptr(), 4, ptr::null(), 0, 1),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        assert_eq!(*depth_counts.get(), [1, 0]);
+
+        // Double `stop`, then restart (`start` after `stop`) and swap to callback B + RGBA8 color.
+        assert_eq!(ok_source_stop(src), OkStatus::Ok);
+        assert_eq!(ok_source_stop(src), OkStatus::Ok);
+        assert_eq!(ok_source_is_streaming(src), 0);
+
+        assert_eq!(ok_source_start(src), OkStatus::Ok);
+        assert_eq!(ok_source_is_streaming(src), 1);
+        assert_eq!(
+            ok_source_set_depth_callback(
+                src,
+                Some(swap_depth_cb_b),
+                depth_counts.get().cast::<c_void>()
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_source_set_color_callback(
+                src,
+                Some(swap_color_cb_rgba),
+                color_fmt.get().cast::<c_void>()
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_mock_push_frame_f32(
+                src,
+                2,
+                2,
+                depth_f32.as_ptr(),
+                4,
+                ptr::null(),
+                0,
+                OK_COLOR_RGBA8,
+                2,
+                2,
+                rgba_bytes.as_ptr(),
+                rgba_bytes.len(),
+                2,
+                555_000,
+                9
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        assert_eq!(*depth_counts.get(), [1, 1]);
+        assert_eq!(*color_fmt.get(), OK_COLOR_RGBA8);
+
+        // Destroy while streaming exercises auto-stop inside `ok_source_destroy`.
         ok_source_destroy(src);
     }
 }

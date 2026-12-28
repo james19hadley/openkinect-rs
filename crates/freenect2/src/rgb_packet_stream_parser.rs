@@ -759,7 +759,7 @@ mod tests {
                 emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
             });
         }
-        assert!(emitted.is_empty());
+        assert_eq!(emitted, Vec::new());
         assert_eq!(parser.stats().skipped_not_ready, 1);
         assert_eq!(parser.buffered_len(), 0);
 
@@ -771,7 +771,7 @@ mod tests {
         parser.feed_if_active(&wire2[split..], true, |pkt| {
             emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
         });
-        assert!(emitted.is_empty());
+        assert_eq!(emitted, Vec::new());
         assert_eq!(parser.stats().skipped_not_ready, 2);
         assert_eq!(parser.buffered_len(), 0);
 
@@ -794,7 +794,7 @@ mod tests {
         parser.feed_if_active(&wire3[split3..], false, |pkt| {
             emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
         });
-        assert!(emitted.is_empty());
+        assert_eq!(emitted, Vec::new());
         assert_eq!(parser.stats().skipped_not_ready, 3);
         assert_eq!(parser.buffered_len(), 0);
         parser.feed_if_active(&wire1, true, |pkt| {
