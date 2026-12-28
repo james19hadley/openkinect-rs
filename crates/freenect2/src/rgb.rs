@@ -263,6 +263,11 @@ fn decode_rgb_jpeg_single_threaded(
         .map_err(|err| Freenect2Error::JpegDecode {
             reason: err.to_string(),
         })?;
+    if hdr.width == 0 || hdr.height == 0 {
+        return Err(Freenect2Error::JpegDecode {
+            reason: "JPEG header did not contain valid image dimensions".to_owned(),
+        });
+    }
     if hdr.width != COLOR_WIDTH || hdr.height != COLOR_HEIGHT {
         return Err(Freenect2Error::UnexpectedColorDimensions {
             expected_width: COLOR_WIDTH,
