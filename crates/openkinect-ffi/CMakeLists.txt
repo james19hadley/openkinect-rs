@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(openkinect_ffi
-    VERSION 0.1.1
+    VERSION 0.2.0
     DESCRIPTION "C11 and C++20 FFI bindings for openkinect (Kinect v1 and v2)"
     LANGUAGES C CXX
 )
@@ -12,6 +12,7 @@ option(OPENKINECT_FFI_BUILD_SHARED "Link shared openkinect_ffi library (OFF for 
 option(OPENKINECT_FFI_RELEASE "Build openkinect-ffi via Cargo in release profile" ON)
 option(OPENKINECT_FFI_NO_DEFAULT_FEATURES "Pass --no-default-features to Cargo" OFF)
 set(OPENKINECT_FFI_FEATURES "" CACHE STRING "Comma-separated Cargo features for openkinect-ffi")
+set(OPENKINECT_FFI_TARGET_CPU "" CACHE STRING "Optional rustc -C target-cpu value (empty = portable binary with runtime SIMD dispatch)")
 set(OPENKINECT_FFI_CARGO_TARGET_DIR "" CACHE PATH "Cargo target directory (defaults to CARGO_TARGET_DIR or workspace target)")
 option(OPENKINECT_FFI_BUILD_TESTS "Build and register C11 and C++20 CTest smoke/replay tests" OFF)
 
@@ -74,11 +75,25 @@ file(GLOB_RECURSE _ok_rust_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../freenect/src/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../freenect2/Cargo.toml"
     "${CMAKE_CURRENT_SOURCE_DIR}/../freenect2/src/*.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../freenect2/src/*.wgsl"
 )
+
+set(_ok_cargo_cmd "${OPENKINECT_FFI_CARGO_EXECUTABLE}" ${_ok_cargo_args})
+if(NOT "${OPENKINECT_FFI_TARGET_CPU}" STREQUAL "")
+    if(DEFINED ENV{RUSTFLAGS} AND NOT "$ENV{RUSTFLAGS}" STREQUAL "")
+        set(_ok_rustflags "$ENV{RUSTFLAGS} -C target-cpu=${OPENKINECT_FFI_TARGET_CPU}")
+    else()
+        set(_ok_rustflags "-C target-cpu=${OPENKINECT_FFI_TARGET_CPU}")
+    endif()
+    set(_ok_cargo_cmd
+        "${CMAKE_COMMAND}" -E env "RUSTFLAGS=${_ok_rustflags}"
+        "${OPENKINECT_FFI_CARGO_EXECUTABLE}" ${_ok_cargo_args}
+    )
+endif()
 
 add_custom_command(
     OUTPUT ${_ok_byproducts}
-    COMMAND "${OPENKINECT_FFI_CARGO_EXECUTABLE}" ${_ok_cargo_args}
+    COMMAND ${_ok_cargo_cmd}
     DEPENDS ${_ok_rust_sources}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Building openkinect-ffi (${_ok_profile}) via Cargo"
@@ -145,7 +160,7 @@ configure_file(
     @ONLY
 )
 
-# Uninstalled pkg-config file for direct build-tree integration
+# Uninstalled pkg-config file for direct build-tree / Caldera integration
 set(OPENKINECT_FFI_PC_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}")
 set(OPENKINECT_FFI_PC_LIBDIR "${OPENKINECT_FFI_PROFILE_DIR}")
 set(OPENKINECT_FFI_PC_INCLUDEDIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -181,16 +196,16 @@ if(OPENKINECT_FFI_BUILD_TESTS)
     target_link_libraries(openkinect_ffi_c11_smoke PRIVATE openkinect::ffi)
     add_test(NAME openkinect_ffi_c11_smoke COMMAND openkinect_ffi_c11_smoke)
 
-    add_executable(openkinect_ffi_cpp20_smoke "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp20_smoke.cpp")
-    set_target_properties(openkinect_ffi_cpp20_smoke PROPERTIES
+    add_executable(openkinect_ffi_cpp20_replay "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp20_replay.cpp")
+    set_target_properties(openkinect_ffi_cpp20_replay PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
         BUILD_RPATH "${OPENKINECT_FFI_PROFILE_DIR}"
     )
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(openkinect_ffi_cpp20_smoke PRIVATE -Wall -Wextra -Werror -pedantic)
+        target_compile_options(openkinect_ffi_cpp20_replay PRIVATE -Wall -Wextra -Werror -pedantic)
     endif()
-    target_link_libraries(openkinect_ffi_cpp20_smoke PRIVATE openkinect::ffi)
-    add_test(NAME openkinect_ffi_cpp20_smoke COMMAND openkinect_ffi_cpp20_smoke)
+    target_link_libraries(openkinect_ffi_cpp20_replay PRIVATE openkinect::ffi)
+    add_test(NAME openkinect_ffi_cpp20_replay COMMAND openkinect_ffi_cpp20_replay)
 endif()

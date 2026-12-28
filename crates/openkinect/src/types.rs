@@ -11,8 +11,8 @@ static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Returns nanoseconds elapsed since this process's shared monotonic clock epoch.
 ///
 /// Both `V1KinectSource` and `V2KinectSource` stamp emitted [`DepthFrame`] and [`ColorFrame`]
-/// payloads with this clock in [`FrameTimestamp::monotonic_ns`] so multi-sensor pipelines share a
-/// single nanosecond timebase across Kinect v1 and v2.
+/// payloads with this clock in [`FrameTimestamp::monotonic_ns`] so multi-sensor pipelines (such as
+/// `Caldera` dual-sensor fusion) share a single nanosecond timebase across Kinect v1 and v2.
 #[must_use]
 pub fn host_monotonic_ns() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
@@ -29,7 +29,7 @@ pub enum SensorGeneration {
 }
 
 impl SensorGeneration {
-    /// Short lowercase identifier (`"kinectv1"` / `"kinectv2"`).
+    /// Short lowercase identifier matching `Caldera` clip metadata (`"kinectv1"` / `"kinectv2"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -195,6 +195,23 @@ pub enum DepthComputeMode {
     Auto,
 }
 
+/// Preferred decoded color pixel layout for Kinect v2 color streams.
+///
+/// Kinect v1 always emits native `RGB24` ([`ColorPixels::Rgb24`]) and ignores this setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ColorFormat {
+    /// Packed 32-bit `B, G, R, X` bytes (default, matching `libfreenect2` `BGRX`).
+    #[default]
+    Bgrx32,
+    /// Packed 32-bit `R, G, B, 0xFF` bytes (`wgpu::TextureFormat::Rgba8Unorm`-native).
+    ///
+    /// On the pure-Rust `zune-jpeg` backend this eliminates the `8.29 MiB` `RGBA -> BGRA`
+    /// swizzle pass per frame; when `v2_register_color_to_depth` is enabled, registered
+    /// `512x424` color frames are also emitted directly as [`ColorPixels::Rgba8`] with zero
+    /// swizzle.
+    Rgba8,
+}
+
 /// Configuration options when opening a [`DepthSource`](crate::DepthSource).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -226,8 +243,16 @@ pub struct DepthSourceOptions {
     ///
     /// When `true`, `V2KinectSource` pairs the latest `1920x1080` RGB frame non-blockingly with
     /// each 30 FPS depth frame, emitting undistorted `512x424` depth and `512x424` depth-aligned
-    /// `BGRX32` color (falling back to depth undistortion until the first color frame arrives).
+    /// color in [`Self::v2_color_format`] (falling back to depth undistortion until the first
+    /// color frame arrives).
     pub v2_register_color_to_depth: bool,
+    /// Preferred decoded color pixel layout for Kinect v2 (`default: ColorFormat::Bgrx32`).
+    ///
+    /// Set to [`ColorFormat::Rgba8`] to decode Kinect v2 frames directly into `[R, G, B, 0xFF]`
+    /// ([`ColorPixels::Rgba8`]) without an `8.29 MiB` `RGBA -> BGRA` swizzle pass on the
+    /// pure-Rust `zune-jpeg` backend (both raw `1920x1080` and depth-registered `512x424`).
+    /// Ignored by Kinect v1.
+    pub v2_color_format: ColorFormat,
 }
 
 impl DepthSourceOptions {
@@ -277,6 +302,7 @@ impl Default for DepthSourceOptions {
             v1_registered_depth: false,
             v2_undistort_depth: false,
             v2_register_color_to_depth: false,
+            v2_color_format: ColorFormat::Bgrx32,
         }
     }
 }
@@ -309,7 +335,7 @@ impl FrameDimensions {
 pub struct FrameTimestamp {
     /// Sensor-reported hardware clock tick (`u32` extended to `u64`).
     pub device_ticks: u64,
-    /// Optional host monotonic capture timestamp in nanoseconds.
+    /// Optional host monotonic capture timestamp in nanoseconds (e.g., from `KINT` `.cdump`).
     pub monotonic_ns: Option<u64>,
     /// Optional driver sequence counter (populated by Kinect v2 and synthetic streams).
     pub sequence: Option<u32>,
@@ -476,15 +502,13 @@ impl DepthIntrinsics {
             DepthPixels::MillimetersU16(src) => {
                 checked_dst_len(pixels, src.len())?;
                 checked_dst_len(expected_xyz, dst_xyz.len())?;
-                let (xyz_chunks, _) = dst_xyz.as_chunks_mut::<3>();
-                project_depth_rows_u16(src, xyz_chunks, width, cx, cy, x_scale, y_scale);
+                project_depth_rows_u16(src, dst_xyz, width, cx, cy, x_scale, y_scale);
                 Ok(())
             }
             DepthPixels::MillimetersF32(src) => {
                 checked_dst_len(pixels, src.len())?;
                 checked_dst_len(expected_xyz, dst_xyz.len())?;
-                let (xyz_chunks, _) = dst_xyz.as_chunks_mut::<3>();
-                project_depth_rows_f32(src, xyz_chunks, width, cx, cy, x_scale, y_scale);
+                project_depth_rows_f32(src, dst_xyz, width, cx, cy, x_scale, y_scale);
                 Ok(())
             }
             DepthPixels::PackedU8(_) => Err(OpenKinectError::UnsupportedBackend(
@@ -529,7 +553,7 @@ pub struct SensorMetadata {
 /// Zero-copy borrowed view over depth pixels emitted by [`DepthSource`](crate::DepthSource).
 #[derive(Debug, Clone, Copy)]
 pub enum DepthPixels<'a> {
-    /// Unaligned integer depth in millimeters (`Kinect v1` `640x480`, `0` = invalid).
+    /// Unaligned integer depth in millimeters (`Kinect v1` `640x480`, `KINT` `.cdump`, `0` = invalid).
     MillimetersU16(&'a [u16]),
     /// Floating-point depth in millimeters (`Kinect v2` `512x424`, `0.0` / `NaN` = invalid).
     MillimetersF32(&'a [f32]),
@@ -617,9 +641,7 @@ impl<'a> DepthPixels<'a> {
             }
             Self::MillimetersU16(src) => {
                 checked_dst_len(src.len(), dst.len())?;
-                for (&val, out) in src.iter().zip(dst.iter_mut()) {
-                    *out = f32::from(val);
-                }
+                write_u16_slice_as_f32(src, dst);
                 Ok(())
             }
             Self::PackedU8(_) => Err(OpenKinectError::UnsupportedBackend(
@@ -693,16 +715,8 @@ impl<'a> IrPixels<'a> {
         checked_dst_len(self.len(), dst.len())?;
         match self {
             Self::F32(src) => dst.copy_from_slice(src),
-            Self::U16(src) => {
-                for (&v, out) in src.iter().zip(dst.iter_mut()) {
-                    *out = f32::from(v);
-                }
-            }
-            Self::U8(src) => {
-                for (&v, out) in src.iter().zip(dst.iter_mut()) {
-                    *out = f32::from(v);
-                }
-            }
+            Self::U16(src) => write_u16_slice_as_f32(src, dst),
+            Self::U8(src) => write_u8_slice_as_f32(src, dst),
         }
         Ok(())
     }
@@ -725,22 +739,22 @@ impl<'a> IrPixels<'a> {
             Self::F32(src) => write_f32_slice_as_u16(src, dst),
             Self::U8(src) => {
                 checked_dst_len(src.len(), dst.len())?;
-                for (&v, out) in src.iter().zip(dst.iter_mut()) {
-                    *out = u16::from(v);
-                }
+                write_u8_slice_as_u16(src, dst);
                 Ok(())
             }
         }
     }
 }
 
-/// Zero-copy borrowed view over color pixels (`RGB24` from v1 or `BGRX32` from v2).
+/// Zero-copy borrowed view over color pixels (`RGB24` from v1, `BGRX32` or `RGBA8` from v2).
 #[derive(Debug, Clone, Copy)]
 pub enum ColorPixels<'a> {
     /// Packed 24-bit `R, G, B` bytes (`3 * pixels`).
     Rgb24(&'a [u8]),
-    /// Packed 32-bit `B, G, R, X` bytes (`4 * pixels`, native `libfreenect2` / `zune-jpeg` layout).
+    /// Packed 32-bit `B, G, R, X` bytes (`4 * pixels`, default `libfreenect2` layout).
     Bgrx32(&'a [u8]),
+    /// Packed 32-bit `R, G, B, A` bytes (`4 * pixels`, direct `zune-jpeg` / `wgpu` layout).
+    Rgba8(&'a [u8]),
     /// Unconverted sensor bytes (for example raw Bayer).
     Raw(&'a [u8]),
 }
@@ -751,7 +765,7 @@ impl<'a> ColorPixels<'a> {
     pub const fn as_rgb24(self) -> Option<&'a [u8]> {
         match self {
             Self::Rgb24(b) => Some(b),
-            Self::Bgrx32(_) | Self::Raw(_) => None,
+            Self::Bgrx32(_) | Self::Rgba8(_) | Self::Raw(_) => None,
         }
     }
 
@@ -760,7 +774,16 @@ impl<'a> ColorPixels<'a> {
     pub const fn as_bgrx32(self) -> Option<&'a [u8]> {
         match self {
             Self::Bgrx32(b) => Some(b),
-            Self::Rgb24(_) | Self::Raw(_) => None,
+            Self::Rgb24(_) | Self::Rgba8(_) | Self::Raw(_) => None,
+        }
+    }
+
+    /// Borrow tightly packed `RGBA8` bytes zero-copy when variant is [`Self::Rgba8`].
+    #[must_use]
+    pub const fn as_rgba8(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Rgba8(b) => Some(b),
+            Self::Rgb24(_) | Self::Bgrx32(_) | Self::Raw(_) => None,
         }
     }
 
@@ -769,22 +792,27 @@ impl<'a> ColorPixels<'a> {
     pub const fn as_raw(self) -> Option<&'a [u8]> {
         match self {
             Self::Raw(b) => Some(b),
-            Self::Rgb24(_) | Self::Bgrx32(_) => None,
+            Self::Rgb24(_) | Self::Bgrx32(_) | Self::Rgba8(_) => None,
         }
     }
 
-    /// Pixel count represented by [`Self::Rgb24`] / [`Self::Bgrx32`], or byte length for [`Self::Raw`].
+    /// Pixel count represented by [`Self::Rgb24`] / [`Self::Bgrx32`] / [`Self::Rgba8`], or byte
+    /// length for [`Self::Raw`].
     #[must_use]
     pub const fn pixel_count(self) -> usize {
         match self {
             Self::Rgb24(b) => b.len() / 3,
-            Self::Bgrx32(b) => b.len() / 4,
+            Self::Bgrx32(b) | Self::Rgba8(b) => b.len() / 4,
             Self::Raw(b) => b.len(),
         }
     }
 
     /// Convert/copy into caller-owned tightly packed `RGBA8` (`4 * pixel_count`) with zero heap
     /// allocations.
+    ///
+    /// For [`Self::Rgba8`], bytes are copied verbatim (preserving existing alpha values such as
+    /// `0x00` on occluded registered pixels). For [`Self::Rgb24`] and [`Self::Bgrx32`], alpha is
+    /// set to `0xFF`.
     ///
     /// # Errors
     ///
@@ -801,6 +829,11 @@ impl<'a> ColorPixels<'a> {
             Self::Bgrx32(src) => {
                 checked_color_dst(src.len(), 4, dst.len(), 4)?;
                 convert_bgrx32_to_rgba8(src, dst);
+                Ok(())
+            }
+            Self::Rgba8(src) => {
+                checked_color_dst(src.len(), 4, dst.len(), 4)?;
+                dst.copy_from_slice(src);
                 Ok(())
             }
             Self::Raw(_) => Err(OpenKinectError::UnsupportedBackend(
@@ -829,6 +862,11 @@ impl<'a> ColorPixels<'a> {
                 convert_bgrx32_to_rgb24(src, dst);
                 Ok(())
             }
+            Self::Rgba8(src) => {
+                checked_color_dst(src.len(), 4, dst.len(), 3)?;
+                convert_rgba8_to_rgb24(src, dst);
+                Ok(())
+            }
             Self::Raw(_) => Err(OpenKinectError::UnsupportedBackend(
                 "cannot convert raw color bytes directly to RGB24".into(),
             )),
@@ -838,84 +876,179 @@ impl<'a> ColorPixels<'a> {
 
 #[inline]
 fn convert_rgb24_to_rgba8(src: &[u8], dst: &mut [u8]) {
-    let (src_blocks, src_rem) = src.as_chunks::<12>();
-    let (dst_blocks, dst_rem) = dst.as_chunks_mut::<16>();
-    for (s, d) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
-        // Read 4 RGB24 pixels (12 bytes) as 3 little-endian u32 words and emit 4 RGBA8 u32 words.
-        let w0 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-        let w1 = u32::from_le_bytes([s[4], s[5], s[6], s[7]]);
-        let w2 = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
-
-        let o0 = (w0 | 0xFF00_0000).to_le_bytes();
-        let o1 = ((w0 >> 24) | (w1 << 8) | 0xFF00_0000).to_le_bytes();
-        let o2 = ((w1 >> 16) | (w2 << 16) | 0xFF00_0000).to_le_bytes();
-        let o3 = ((w2 >> 8) | 0xFF00_0000).to_le_bytes();
-
-        d[0..4].copy_from_slice(&o0);
-        d[4..8].copy_from_slice(&o1);
-        d[8..12].copy_from_slice(&o2);
-        d[12..16].copy_from_slice(&o3);
+    struct ConvertRgb24ToRgba8<'a> {
+        src: &'a [u8],
+        dst: &'a mut [u8],
     }
-    for (px, out) in src_rem
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .zip(dst_rem.as_chunks_mut::<4>().0.iter_mut())
-    {
-        out[0] = px[0];
-        out[1] = px[1];
-        out[2] = px[2];
-        out[3] = 0xFF;
+
+    impl pulp::WithSimd for ConvertRgb24ToRgba8<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            let (src_blocks, src_rem) = self.src.as_chunks::<12>();
+            let (dst_blocks, dst_rem) = self.dst.as_chunks_mut::<16>();
+            for (s, d) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+                // Read 4 RGB24 pixels (12 bytes) as 3 little-endian u32 words and emit 4 RGBA8 u32 words.
+                let w0 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                let w1 = u32::from_le_bytes([s[4], s[5], s[6], s[7]]);
+                let w2 = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+
+                let o0 = (w0 | 0xFF00_0000).to_le_bytes();
+                let o1 = ((w0 >> 24) | (w1 << 8) | 0xFF00_0000).to_le_bytes();
+                let o2 = ((w1 >> 16) | (w2 << 16) | 0xFF00_0000).to_le_bytes();
+                let o3 = ((w2 >> 8) | 0xFF00_0000).to_le_bytes();
+
+                d[0..4].copy_from_slice(&o0);
+                d[4..8].copy_from_slice(&o1);
+                d[8..12].copy_from_slice(&o2);
+                d[12..16].copy_from_slice(&o3);
+            }
+            for (px, out) in src_rem
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst_rem.as_chunks_mut::<4>().0.iter_mut())
+            {
+                out[0] = px[0];
+                out[1] = px[1];
+                out[2] = px[2];
+                out[3] = 0xFF;
+            }
+        }
     }
+
+    pulp::Arch::new().dispatch(ConvertRgb24ToRgba8 { src, dst });
 }
 
 #[inline]
 fn convert_bgrx32_to_rgba8(src: &[u8], dst: &mut [u8]) {
-    for (px, out) in src
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let w = u32::from_le_bytes(*px);
-        let rgba =
-            (w & 0x0000_FF00) | ((w & 0x0000_00FF) << 16) | ((w >> 16) & 0x0000_00FF) | 0xFF00_0000;
-        *out = rgba.to_le_bytes();
+    struct ConvertBgrx32ToRgba8<'a> {
+        src: &'a [u8],
+        dst: &'a mut [u8],
     }
+
+    impl pulp::WithSimd for ConvertBgrx32ToRgba8<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            for (px, out) in self
+                .src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(self.dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let w = u32::from_le_bytes(*px);
+                let rgba = (w & 0x0000_FF00)
+                    | ((w & 0x0000_00FF) << 16)
+                    | ((w >> 16) & 0x0000_00FF)
+                    | 0xFF00_0000;
+                *out = rgba.to_le_bytes();
+            }
+        }
+    }
+
+    pulp::Arch::new().dispatch(ConvertBgrx32ToRgba8 { src, dst });
 }
 
 #[inline]
 fn convert_bgrx32_to_rgb24(src: &[u8], dst: &mut [u8]) {
-    let (src_blocks, src_rem) = src.as_chunks::<16>();
-    let (dst_blocks, dst_rem) = dst.as_chunks_mut::<12>();
-    for (s, d) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
-        // Pack 4 BGRX32 pixels (16 bytes) into 3 little-endian u32 words (12 RGB24 bytes).
-        let c0 = u32::from_be_bytes([s[0], s[1], s[2], s[3]]) >> 8;
-        let c1 = u32::from_be_bytes([s[4], s[5], s[6], s[7]]) >> 8;
-        let c2 = u32::from_be_bytes([s[8], s[9], s[10], s[11]]) >> 8;
-        let c3 = u32::from_be_bytes([s[12], s[13], s[14], s[15]]) >> 8;
-
-        let o0 = (c0 | (c1 << 24)).to_le_bytes();
-        let o1 = ((c1 >> 8) | (c2 << 16)).to_le_bytes();
-        let o2 = ((c2 >> 16) | (c3 << 8)).to_le_bytes();
-
-        d[0..4].copy_from_slice(&o0);
-        d[4..8].copy_from_slice(&o1);
-        d[8..12].copy_from_slice(&o2);
+    struct ConvertBgrx32ToRgb24<'a> {
+        src: &'a [u8],
+        dst: &'a mut [u8],
     }
-    for (px, out) in src_rem
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst_rem.as_chunks_mut::<3>().0.iter_mut())
-    {
-        out[0] = px[2];
-        out[1] = px[1];
-        out[2] = px[0];
+
+    impl pulp::WithSimd for ConvertBgrx32ToRgb24<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            let (src_blocks, src_rem) = self.src.as_chunks::<16>();
+            let (dst_blocks, dst_rem) = self.dst.as_chunks_mut::<12>();
+            for (s, d) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+                // Pack 4 BGRX32 pixels (16 bytes) into 3 little-endian u32 words (12 RGB24 bytes).
+                let c0 = u32::from_be_bytes([s[0], s[1], s[2], s[3]]) >> 8;
+                let c1 = u32::from_be_bytes([s[4], s[5], s[6], s[7]]) >> 8;
+                let c2 = u32::from_be_bytes([s[8], s[9], s[10], s[11]]) >> 8;
+                let c3 = u32::from_be_bytes([s[12], s[13], s[14], s[15]]) >> 8;
+
+                let o0 = (c0 | (c1 << 24)).to_le_bytes();
+                let o1 = ((c1 >> 8) | (c2 << 16)).to_le_bytes();
+                let o2 = ((c2 >> 16) | (c3 << 8)).to_le_bytes();
+
+                d[0..4].copy_from_slice(&o0);
+                d[4..8].copy_from_slice(&o1);
+                d[8..12].copy_from_slice(&o2);
+            }
+            for (px, out) in src_rem
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_rem.as_chunks_mut::<3>().0.iter_mut())
+            {
+                out[0] = px[2];
+                out[1] = px[1];
+                out[2] = px[0];
+            }
+        }
     }
+
+    pulp::Arch::new().dispatch(ConvertBgrx32ToRgb24 { src, dst });
 }
 
 #[inline]
+fn convert_rgba8_to_rgb24(src: &[u8], dst: &mut [u8]) {
+    struct ConvertRgba8ToRgb24<'a> {
+        src: &'a [u8],
+        dst: &'a mut [u8],
+    }
+
+    impl pulp::WithSimd for ConvertRgba8ToRgb24<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            let (src_blocks, src_rem) = self.src.as_chunks::<16>();
+            let (dst_blocks, dst_rem) = self.dst.as_chunks_mut::<12>();
+            for (s, d) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+                // Pack 4 RGBA8 pixels (16 bytes) into 3 little-endian u32 words (12 RGB24 bytes).
+                let c0 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) & 0x00FF_FFFF;
+                let c1 = u32::from_le_bytes([s[4], s[5], s[6], s[7]]) & 0x00FF_FFFF;
+                let c2 = u32::from_le_bytes([s[8], s[9], s[10], s[11]]) & 0x00FF_FFFF;
+                let c3 = u32::from_le_bytes([s[12], s[13], s[14], s[15]]) & 0x00FF_FFFF;
+
+                let o0 = (c0 | (c1 << 24)).to_le_bytes();
+                let o1 = ((c1 >> 8) | (c2 << 16)).to_le_bytes();
+                let o2 = ((c2 >> 16) | (c3 << 8)).to_le_bytes();
+
+                d[0..4].copy_from_slice(&o0);
+                d[4..8].copy_from_slice(&o1);
+                d[8..12].copy_from_slice(&o2);
+            }
+            for (px, out) in src_rem
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_rem.as_chunks_mut::<3>().0.iter_mut())
+            {
+                out[0] = px[0];
+                out[1] = px[1];
+                out[2] = px[2];
+            }
+        }
+    }
+
+    pulp::Arch::new().dispatch(ConvertRgba8ToRgb24 { src, dst });
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn f32_round_to_u16(val: f32) -> u16 {
     // Exact bit-for-bit match with:
     //   if val > 0.0 && val.is_finite() { val.round().clamp(0.0, 65535.0) as u16 } else { 0 }
@@ -939,82 +1072,554 @@ fn f32_round_to_u16(val: f32) -> u16 {
 }
 
 fn write_f32_slice_as_u16(src: &[f32], dst: &mut [u16]) -> Result<(), OpenKinectError> {
-    checked_dst_len(src.len(), dst.len())?;
-    for (&val, out) in src.iter().zip(dst.iter_mut()) {
-        *out = f32_round_to_u16(val);
+    struct WriteF32ToU16<'a> {
+        src: &'a [f32],
+        dst: &'a mut [u16],
     }
+
+    impl pulp::WithSimd for WriteF32ToU16<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            for (&val, out) in self.src.iter().zip(self.dst.iter_mut()) {
+                *out = f32_round_to_u16(val);
+            }
+        }
+    }
+
+    checked_dst_len(src.len(), dst.len())?;
+    pulp::Arch::new().dispatch(WriteF32ToU16 { src, dst });
     Ok(())
 }
 
-#[inline]
-fn project_depth_rows_u16(
+fn write_u16_slice_as_f32(src: &[u16], dst: &mut [f32]) {
+    struct WriteU16ToF32<'a> {
+        src: &'a [u16],
+        dst: &'a mut [f32],
+    }
+
+    impl pulp::WithSimd for WriteU16ToF32<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            for (&val, out) in self.src.iter().zip(self.dst.iter_mut()) {
+                *out = f32::from(val);
+            }
+        }
+    }
+
+    pulp::Arch::new().dispatch(WriteU16ToF32 { src, dst });
+}
+
+fn write_u8_slice_as_f32(src: &[u8], dst: &mut [f32]) {
+    struct WriteU8ToF32<'a> {
+        src: &'a [u8],
+        dst: &'a mut [f32],
+    }
+
+    impl pulp::WithSimd for WriteU8ToF32<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            for (&val, out) in self.src.iter().zip(self.dst.iter_mut()) {
+                *out = f32::from(val);
+            }
+        }
+    }
+
+    pulp::Arch::new().dispatch(WriteU8ToF32 { src, dst });
+}
+
+fn write_u8_slice_as_u16(src: &[u8], dst: &mut [u16]) {
+    struct WriteU8ToU16<'a> {
+        src: &'a [u8],
+        dst: &'a mut [u16],
+    }
+
+    impl pulp::WithSimd for WriteU8ToU16<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+            for (&val, out) in self.src.iter().zip(self.dst.iter_mut()) {
+                *out = u16::from(val);
+            }
+        }
+    }
+
+    pulp::Arch::new().dispatch(WriteU8ToU16 { src, dst });
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn store_aos3_x8_avx(
+    avx: pulp::core_arch::x86::Avx,
+    x: pulp::f32x8,
+    y: pulp::f32x8,
+    z: pulp::f32x8,
+    dst: &mut [f32; 24],
+) {
+    // 3 in-lane `vpermilps` (3 Port-5 uops total for 8 pixels, ZERO cross-lane `vpermpd`)
+    // place every lane into its target position mod 4, followed by 6 `vblendps` (Ports 0/1/5)
+    // and 6 128-bit stores (`vmovups` + `vextractf128 mem` -> 0 Port-5 uops).
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64 as arch;
+
+    let xv: arch::__m256 = pulp::cast(x);
+    let yv: arch::__m256 = pulp::cast(y);
+    let zv: arch::__m256 = pulp::cast(z);
+
+    // [x0, x3, x2, x1 | x4, x7, x6, x5]
+    let xp = avx._mm256_permute_ps::<0b01_10_11_00>(xv);
+    // [y1, y0, y3, y2 | y5, y4, y7, y6]
+    let yp = avx._mm256_permute_ps::<0b10_11_00_01>(yv);
+    // [z2, z1, z0, z3 | z6, z5, z4, z7]
+    let zp = avx._mm256_permute_ps::<0b11_00_01_10>(zv);
+
+    // r0 = [x0, y0, z0, x1 | x4, y4, z4, x5]
+    let r0 = avx._mm256_blend_ps::<0x44>(avx._mm256_blend_ps::<0x22>(xp, yp), zp);
+    // r1 = [y1, z1, x2, y2 | y5, z5, x6, y6]
+    let r1 = avx._mm256_blend_ps::<0x44>(avx._mm256_blend_ps::<0x22>(yp, zp), xp);
+    // r2 = [z2, x3, y3, z3 | z6, x7, y7, z7]
+    let r2 = avx._mm256_blend_ps::<0x44>(avx._mm256_blend_ps::<0x22>(zp, xp), yp);
+
+    let lo0: [f32; 4] = pulp::cast(avx._mm256_castps256_ps128(r0));
+    let lo1: [f32; 4] = pulp::cast(avx._mm256_castps256_ps128(r1));
+    let lo2: [f32; 4] = pulp::cast(avx._mm256_castps256_ps128(r2));
+    let hi0: [f32; 4] = pulp::cast(avx._mm256_extractf128_ps::<1>(r0));
+    let hi1: [f32; 4] = pulp::cast(avx._mm256_extractf128_ps::<1>(r1));
+    let hi2: [f32; 4] = pulp::cast(avx._mm256_extractf128_ps::<1>(r2));
+
+    dst[0..4].copy_from_slice(&lo0);
+    dst[4..8].copy_from_slice(&lo1);
+    dst[8..12].copy_from_slice(&lo2);
+    dst[12..16].copy_from_slice(&hi0);
+    dst[16..20].copy_from_slice(&hi1);
+    dst[20..24].copy_from_slice(&hi2);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+fn project_depth_rows_u16_avx2(
+    avx: pulp::core_arch::x86::Avx,
+    avx2: pulp::core_arch::x86::Avx2,
     src: &[u16],
-    dst_xyz: &mut [[f32; 3]],
+    dst_xyz: &mut [f32],
     width: usize,
     cx: f32,
     cy: f32,
     x_scale: f32,
     y_scale: f32,
 ) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64 as arch;
+
     if width == 0 {
         return;
     }
+    let row_floats = width * 3;
+    let cx_v = avx._mm256_set1_ps(cx);
+    let x_scale_v = avx._mm256_set1_ps(x_scale);
+    let zero_v = avx._mm256_setzero_ps();
+    let step8 = avx._mm256_set1_ps(8.0);
+    let init_x: arch::__m256 = pulp::cast([0.0_f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+
     for (y, (src_row, dst_row)) in src
         .chunks_exact(width)
-        .zip(dst_xyz.chunks_exact_mut(width))
+        .zip(dst_xyz.chunks_exact_mut(row_floats))
         .enumerate()
     {
-        // `width` and `height` are checked <= 2^24 in caller so row/col indices fit losslessly in i32 and f32.
         #[allow(clippy::cast_precision_loss)]
         let y_factor = (y as f32 - cy) * y_scale;
-        for (x_i, (&raw, out)) in (0_i32..).zip(src_row.iter().zip(dst_row.iter_mut())) {
+        let y_fac_v = avx._mm256_set1_ps(y_factor);
+        let mut x_idx = init_x;
+
+        let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<24>();
+        for (s8, d24) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let raw128: arch::__m128i = pulp::cast(*s8);
+            let z = avx._mm256_cvtepi32_ps(avx2._mm256_cvtepu16_epi32(raw128));
+            let xf = avx._mm256_mul_ps(avx._mm256_sub_ps(x_idx, cx_v), x_scale_v);
+            let x = avx._mm256_add_ps(avx._mm256_mul_ps(xf, z), zero_v);
+            let y_out = avx._mm256_add_ps(avx._mm256_mul_ps(y_fac_v, z), zero_v);
+            store_aos3_x8_avx(avx, pulp::cast(x), pulp::cast(y_out), pulp::cast(z), d24);
+            x_idx = avx._mm256_add_ps(x_idx, step8);
+        }
+
+        let x_base = src_chunks.len() * 8;
+        for (i, (&raw, out)) in src_rem
+            .iter()
+            .zip(dst_rem.as_chunks_mut::<3>().0.iter_mut())
+            .enumerate()
+        {
             let z = f32::from(raw);
             #[allow(clippy::cast_precision_loss)]
-            let x_factor = (x_i as f32 - cx) * x_scale;
-            // Adding `+0.0` canonicalizes `-0.0` (when `raw == 0` and `x_factor < 0`) to `+0.0`
-            // without any branch or bitmask, leaving all non-zero values bit-identical.
-            out[0] = x_factor * z + 0.0;
+            let xf = ((x_base + i) as f32 - cx) * x_scale;
+            out[0] = xf * z + 0.0;
             out[1] = y_factor * z + 0.0;
             out[2] = z;
         }
     }
 }
 
-#[inline]
-fn project_depth_rows_f32(
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+fn project_depth_rows_f32_avx2(
+    avx: pulp::core_arch::x86::Avx,
+    avx2: pulp::core_arch::x86::Avx2,
     src: &[f32],
-    dst_xyz: &mut [[f32; 3]],
+    dst_xyz: &mut [f32],
     width: usize,
     cx: f32,
     cy: f32,
     x_scale: f32,
     y_scale: f32,
 ) {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86 as arch;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64 as arch;
+
     if width == 0 {
         return;
     }
+    let row_floats = width * 3;
+    let cx_v = avx._mm256_set1_ps(cx);
+    let x_scale_v = avx._mm256_set1_ps(x_scale);
+    let zero_v = avx._mm256_setzero_ps();
+    let step8 = avx._mm256_set1_ps(8.0);
+    let init_x: arch::__m256 = pulp::cast([0.0_f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    let one_i = avx._mm256_set1_epi32(1);
+    let sign_bias = avx._mm256_set1_epi32(i32::MIN);
+    // `0x7F7F_FFFF ^ 0x8000_0000` as signed `i32` (`-8_388_609`).
+    let upper_biased = avx._mm256_set1_epi32(-8_388_609_i32);
+
     for (y, (src_row, dst_row)) in src
         .chunks_exact(width)
-        .zip(dst_xyz.chunks_exact_mut(width))
+        .zip(dst_xyz.chunks_exact_mut(row_floats))
         .enumerate()
     {
-        // `width` and `height` are checked <= 2^24 in caller so row/col indices fit losslessly in i32 and f32.
         #[allow(clippy::cast_precision_loss)]
         let y_factor = (y as f32 - cy) * y_scale;
-        for (x_i, (&raw, out)) in (0_i32..).zip(src_row.iter().zip(dst_row.iter_mut())) {
-            // Single unsigned range check matches `raw > 0.0 && raw.is_finite()` across all 2^32 f32s:
-            // finite positives have bit patterns `0x0000_0001..=0x7F7F_FFFF`.
+        let y_fac_v = avx._mm256_set1_ps(y_factor);
+        let mut x_idx = init_x;
+
+        let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<24>();
+        for (s8, d24) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let raw_v: arch::__m256 = pulp::cast(*s8);
+            let bits = avx._mm256_castps_si256(raw_v);
+            let sub1 = avx2._mm256_sub_epi32(bits, one_i);
+            let biased = avx2._mm256_xor_si256(sub1, sign_bias);
+            let mask = avx2._mm256_cmpgt_epi32(upper_biased, biased);
+            let z = avx._mm256_castsi256_ps(avx2._mm256_and_si256(bits, mask));
+            let xf = avx._mm256_mul_ps(avx._mm256_sub_ps(x_idx, cx_v), x_scale_v);
+            let x = avx._mm256_add_ps(avx._mm256_mul_ps(xf, z), zero_v);
+            let y_out = avx._mm256_add_ps(avx._mm256_mul_ps(y_fac_v, z), zero_v);
+            store_aos3_x8_avx(avx, pulp::cast(x), pulp::cast(y_out), pulp::cast(z), d24);
+            x_idx = avx._mm256_add_ps(x_idx, step8);
+        }
+
+        let x_base = src_chunks.len() * 8;
+        for (i, (&raw, out)) in src_rem
+            .iter()
+            .zip(dst_rem.as_chunks_mut::<3>().0.iter_mut())
+            .enumerate()
+        {
             let bits = raw.to_bits();
             let valid = bits.wrapping_sub(1) < 0x7F7F_FFFF;
             let mask = 0_u32.wrapping_sub(u32::from(valid));
             let z = f32::from_bits(bits & mask);
             #[allow(clippy::cast_precision_loss)]
-            let x_factor = (x_i as f32 - cx) * x_scale;
-            out[0] = x_factor * z + 0.0;
+            let xf = ((x_base + i) as f32 - cx) * x_scale;
+            out[0] = xf * z + 0.0;
             out[1] = y_factor * z + 0.0;
             out[2] = z;
         }
     }
+}
+
+const PROJECT_X_TILE: usize = 1024;
+
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::cast_precision_loss)]
+fn fill_x_factors(out: &mut [f32], x_start: usize, cx: f32, x_scale: f32) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = ((x_start + i) as f32 - cx) * x_scale;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn project_tile_u16(src: &[u16], x_factors: &[f32], dst: &mut [[f32; 3]], y_factor: f32) {
+    for ((&raw, &xf), out) in src.iter().zip(x_factors.iter()).zip(dst.iter_mut()) {
+        let z = f32::from(raw);
+        out[0] = xf * z + 0.0;
+        out[1] = y_factor * z + 0.0;
+        out[2] = z;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn project_tile_f32(src: &[f32], x_factors: &[f32], dst: &mut [[f32; 3]], y_factor: f32) {
+    for ((&raw, &xf), out) in src.iter().zip(x_factors.iter()).zip(dst.iter_mut()) {
+        // Single unsigned range check matches `raw > 0.0 && raw.is_finite()` across all 2^32 f32s:
+        // finite positives have bit patterns `0x0000_0001..=0x7F7F_FFFF`.
+        let bits = raw.to_bits();
+        let valid = bits.wrapping_sub(1) < 0x7F7F_FFFF;
+        let mask = 0_u32.wrapping_sub(u32::from(valid));
+        let z = f32::from_bits(bits & mask);
+        out[0] = xf * z + 0.0;
+        out[1] = y_factor * z + 0.0;
+        out[2] = z;
+    }
+}
+
+struct ProjectDepthRowsU16<'a> {
+    src: &'a [u16],
+    dst_xyz: &'a mut [[f32; 3]],
+    width: usize,
+    cx: f32,
+    cy: f32,
+    x_scale: f32,
+    y_scale: f32,
+}
+
+impl pulp::WithSimd for ProjectDepthRowsU16<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::cast_precision_loss)]
+    fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+        if self.width == 0 {
+            return;
+        }
+        let mut x_tile = [0.0_f32; PROJECT_X_TILE];
+        if self.width <= PROJECT_X_TILE {
+            let x_factors = &mut x_tile[..self.width];
+            fill_x_factors(x_factors, 0, self.cx, self.x_scale);
+            for (y, (src_row, dst_row)) in self
+                .src
+                .chunks_exact(self.width)
+                .zip(self.dst_xyz.chunks_exact_mut(self.width))
+                .enumerate()
+            {
+                let y_factor = (y as f32 - self.cy) * self.y_scale;
+                project_tile_u16(src_row, x_factors, dst_row, y_factor);
+            }
+        } else {
+            for (y, (src_row, dst_row)) in self
+                .src
+                .chunks_exact(self.width)
+                .zip(self.dst_xyz.chunks_exact_mut(self.width))
+                .enumerate()
+            {
+                let y_factor = (y as f32 - self.cy) * self.y_scale;
+                for (tile_idx, (src_chunk, dst_chunk)) in src_row
+                    .chunks(PROJECT_X_TILE)
+                    .zip(dst_row.chunks_mut(PROJECT_X_TILE))
+                    .enumerate()
+                {
+                    let x_factors = &mut x_tile[..src_chunk.len()];
+                    fill_x_factors(x_factors, tile_idx * PROJECT_X_TILE, self.cx, self.x_scale);
+                    project_tile_u16(src_chunk, x_factors, dst_chunk, y_factor);
+                }
+            }
+        }
+    }
+}
+
+struct ProjectDepthRowsF32<'a> {
+    src: &'a [f32],
+    dst_xyz: &'a mut [[f32; 3]],
+    width: usize,
+    cx: f32,
+    cy: f32,
+    x_scale: f32,
+    y_scale: f32,
+}
+
+impl pulp::WithSimd for ProjectDepthRowsF32<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::cast_precision_loss)]
+    fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+        if self.width == 0 {
+            return;
+        }
+        let mut x_tile = [0.0_f32; PROJECT_X_TILE];
+        if self.width <= PROJECT_X_TILE {
+            let x_factors = &mut x_tile[..self.width];
+            fill_x_factors(x_factors, 0, self.cx, self.x_scale);
+            for (y, (src_row, dst_row)) in self
+                .src
+                .chunks_exact(self.width)
+                .zip(self.dst_xyz.chunks_exact_mut(self.width))
+                .enumerate()
+            {
+                let y_factor = (y as f32 - self.cy) * self.y_scale;
+                project_tile_f32(src_row, x_factors, dst_row, y_factor);
+            }
+        } else {
+            for (y, (src_row, dst_row)) in self
+                .src
+                .chunks_exact(self.width)
+                .zip(self.dst_xyz.chunks_exact_mut(self.width))
+                .enumerate()
+            {
+                let y_factor = (y as f32 - self.cy) * self.y_scale;
+                for (tile_idx, (src_chunk, dst_chunk)) in src_row
+                    .chunks(PROJECT_X_TILE)
+                    .zip(dst_row.chunks_mut(PROJECT_X_TILE))
+                    .enumerate()
+                {
+                    let x_factors = &mut x_tile[..src_chunk.len()];
+                    fill_x_factors(x_factors, tile_idx * PROJECT_X_TILE, self.cx, self.x_scale);
+                    project_tile_f32(src_chunk, x_factors, dst_chunk, y_factor);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn project_depth_rows_u16_with_arch(
+    arch: pulp::Arch,
+    src: &[u16],
+    dst_xyz: &mut [f32],
+    width: usize,
+    cx: f32,
+    cy: f32,
+    x_scale: f32,
+    y_scale: f32,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(v3) = match arch {
+        pulp::Arch::V3(v3) => Some(v3),
+        pulp::Arch::V4(v4) => Some(*v4),
+        _ => None,
+    } {
+        v3.vectorize(
+            #[inline(always)]
+            move || {
+                project_depth_rows_u16_avx2(
+                    v3.avx, v3.avx2, src, dst_xyz, width, cx, cy, x_scale, y_scale,
+                );
+            },
+        );
+        return;
+    }
+    let (xyz_chunks, _) = dst_xyz.as_chunks_mut::<3>();
+    arch.dispatch(ProjectDepthRowsU16 {
+        src,
+        dst_xyz: xyz_chunks,
+        width,
+        cx,
+        cy,
+        x_scale,
+        y_scale,
+    });
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn project_depth_rows_f32_with_arch(
+    arch: pulp::Arch,
+    src: &[f32],
+    dst_xyz: &mut [f32],
+    width: usize,
+    cx: f32,
+    cy: f32,
+    x_scale: f32,
+    y_scale: f32,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(v3) = match arch {
+        pulp::Arch::V3(v3) => Some(v3),
+        pulp::Arch::V4(v4) => Some(*v4),
+        _ => None,
+    } {
+        v3.vectorize(
+            #[inline(always)]
+            move || {
+                project_depth_rows_f32_avx2(
+                    v3.avx, v3.avx2, src, dst_xyz, width, cx, cy, x_scale, y_scale,
+                );
+            },
+        );
+        return;
+    }
+    let (xyz_chunks, _) = dst_xyz.as_chunks_mut::<3>();
+    arch.dispatch(ProjectDepthRowsF32 {
+        src,
+        dst_xyz: xyz_chunks,
+        width,
+        cx,
+        cy,
+        x_scale,
+        y_scale,
+    });
+}
+
+#[inline]
+fn project_depth_rows_u16(
+    src: &[u16],
+    dst_xyz: &mut [f32],
+    width: usize,
+    cx: f32,
+    cy: f32,
+    x_scale: f32,
+    y_scale: f32,
+) {
+    project_depth_rows_u16_with_arch(
+        pulp::Arch::new(),
+        src,
+        dst_xyz,
+        width,
+        cx,
+        cy,
+        x_scale,
+        y_scale,
+    );
+}
+
+#[inline]
+fn project_depth_rows_f32(
+    src: &[f32],
+    dst_xyz: &mut [f32],
+    width: usize,
+    cx: f32,
+    cy: f32,
+    x_scale: f32,
+    y_scale: f32,
+) {
+    project_depth_rows_f32_with_arch(
+        pulp::Arch::new(),
+        src,
+        dst_xyz,
+        width,
+        cx,
+        cy,
+        x_scale,
+        y_scale,
+    );
 }
 
 #[inline]
@@ -1143,6 +1748,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn color_and_ir_pixel_conversions_match_expected_byte_layouts()
     -> Result<(), Box<dyn std::error::Error>> {
         let rgb = [10_u8, 20, 30, 40, 50, 60];
@@ -1170,6 +1776,24 @@ mod tests {
         let mut out_rgba = [0_u8; 8];
         bgrx_view.write_rgba_into(&mut out_rgba)?;
         assert_eq!(out_rgba, [10, 20, 30, 255, 40, 50, 60, 255]);
+
+        let rgba_src = [10_u8, 20, 30, 255, 40, 50, 60, 0];
+        let direct_rgba_view = ColorPixels::Rgba8(&rgba_src);
+        assert_eq!(
+            direct_rgba_view.as_rgba8().map(<[u8]>::as_ptr),
+            Some(rgba_src.as_ptr())
+        );
+        assert!(direct_rgba_view.as_rgb24().is_none());
+        assert!(direct_rgba_view.as_bgrx32().is_none());
+        assert_eq!(direct_rgba_view.pixel_count(), 2);
+
+        let mut rgba_copy = [0_u8; 8];
+        direct_rgba_view.write_rgba_into(&mut rgba_copy)?;
+        assert_eq!(rgba_copy, rgba_src);
+
+        let mut rgb_from_rgba = [0_u8; 6];
+        direct_rgba_view.write_rgb_into(&mut rgb_from_rgba)?;
+        assert_eq!(rgb_from_rgba, rgb);
 
         // Unaligned source byte lengths report accurate source length mismatch (expected != actual).
         let unaligned_rgb = [1_u8, 2, 3, 4, 5];
@@ -1518,6 +2142,11 @@ mod tests {
             ColorPixels::Bgrx32(&bgrx).write_rgba_into(&mut rgba_from_bgrx)?;
             let mut rgb_from_bgrx = vec![0_u8; pixels * 3];
             ColorPixels::Bgrx32(&bgrx).write_rgb_into(&mut rgb_from_bgrx)?;
+            let mut direct_rgba_copy = vec![0_u8; pixels * 4];
+            ColorPixels::Rgba8(&bgrx).write_rgba_into(&mut direct_rgba_copy)?;
+            let mut packed_rgb_from_rgba = vec![0_u8; pixels * 3];
+            ColorPixels::Rgba8(&bgrx).write_rgb_into(&mut packed_rgb_from_rgba)?;
+            assert_eq!(direct_rgba_copy, bgrx);
             for p in 0..pixels {
                 assert_eq!(
                     &rgba_from_bgrx[p * 4..p * 4 + 4],
@@ -1526,6 +2155,10 @@ mod tests {
                 assert_eq!(
                     &rgb_from_bgrx[p * 3..p * 3 + 3],
                     &[bgrx[p * 4 + 2], bgrx[p * 4 + 1], bgrx[p * 4]]
+                );
+                assert_eq!(
+                    &packed_rgb_from_rgba[p * 3..p * 3 + 3],
+                    &[bgrx[p * 4], bgrx[p * 4 + 1], bgrx[p * 4 + 2]]
                 );
             }
         }
@@ -1549,7 +2182,7 @@ mod tests {
         let x_scale = 1.0_f32 / intr.fx;
         let y_scale = 1.0_f32 / intr.fy;
 
-        for width in [1_usize, 3, 7, 8, 9, 15, 16, 17, 31] {
+        for width in [1_usize, 3, 7, 8, 9, 15, 16, 17, 31, 1025] {
             let height = 5_usize;
             let dims = FrameDimensions::new(width, height);
             let n = width * height;
@@ -1611,6 +2244,32 @@ mod tests {
             }
             assert_f32_slice_bits_eq(&u16_xyz, &int_expected);
             assert_f32_slice_bits_eq(&f32_xyz, &float_expected);
+
+            // Also verify the portable `Scalar` fallback matches bit-for-bit across all widths.
+            let mut u16_scalar = vec![0.0_f32; n * 3];
+            let mut f32_scalar = vec![0.0_f32; n * 3];
+            project_depth_rows_u16_with_arch(
+                pulp::Arch::Scalar,
+                &u16_src,
+                &mut u16_scalar,
+                width,
+                intr.cx,
+                intr.cy,
+                x_scale,
+                y_scale,
+            );
+            project_depth_rows_f32_with_arch(
+                pulp::Arch::Scalar,
+                &f32_src,
+                &mut f32_scalar,
+                width,
+                intr.cx,
+                intr.cy,
+                x_scale,
+                y_scale,
+            );
+            assert_f32_slice_bits_eq(&u16_scalar, &int_expected);
+            assert_f32_slice_bits_eq(&f32_scalar, &float_expected);
         }
         Ok(())
     }

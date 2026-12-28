@@ -153,15 +153,39 @@ pub(crate) fn validate_raw_11bit_slice(input_raw: &[u16]) -> Result<(), Freenect
 }
 
 #[inline]
-fn map_8_raw_to_mm_into(clamped: &[u16; DEPTH_RAW_MAX_VALUE], src: &[u16; 8], dst: &mut [u16; 8]) {
-    dst[0] = clamped[usize::from(src[0]) & 0x7FF];
-    dst[1] = clamped[usize::from(src[1]) & 0x7FF];
-    dst[2] = clamped[usize::from(src[2]) & 0x7FF];
-    dst[3] = clamped[usize::from(src[3]) & 0x7FF];
-    dst[4] = clamped[usize::from(src[4]) & 0x7FF];
-    dst[5] = clamped[usize::from(src[5]) & 0x7FF];
-    dst[6] = clamped[usize::from(src[6]) & 0x7FF];
-    dst[7] = clamped[usize::from(src[7]) & 0x7FF];
+#[allow(clippy::cast_possible_truncation)]
+fn map_12_raw_to_mm_into(
+    clamped: &[u16; DEPTH_RAW_MAX_VALUE],
+    src: &[u16; 12],
+    dst: &mut [u16; 12],
+) {
+    // 12-pixel stride (> LLVM's 8-lane interleave group threshold) plus 3× `u64` GPR loads keeps
+    // masking `& 0x7FF` and LUT indexing in scalar GPRs, preventing both SSE2 `pextrw` chains and
+    // AVX-512 `vpermt2w` / `vpgather` vectorization regressions.
+    let w0 = u64::from(src[0])
+        | (u64::from(src[1]) << 16)
+        | (u64::from(src[2]) << 32)
+        | (u64::from(src[3]) << 48);
+    let w1 = u64::from(src[4])
+        | (u64::from(src[5]) << 16)
+        | (u64::from(src[6]) << 32)
+        | (u64::from(src[7]) << 48);
+    let w2 = u64::from(src[8])
+        | (u64::from(src[9]) << 16)
+        | (u64::from(src[10]) << 32)
+        | (u64::from(src[11]) << 48);
+    dst[0] = clamped[(w0 as usize) & 0x7FF];
+    dst[1] = clamped[((w0 >> 16) as usize) & 0x7FF];
+    dst[2] = clamped[((w0 >> 32) as usize) & 0x7FF];
+    dst[3] = clamped[((w0 >> 48) as usize) & 0x7FF];
+    dst[4] = clamped[(w1 as usize) & 0x7FF];
+    dst[5] = clamped[((w1 >> 16) as usize) & 0x7FF];
+    dst[6] = clamped[((w1 >> 32) as usize) & 0x7FF];
+    dst[7] = clamped[((w1 >> 48) as usize) & 0x7FF];
+    dst[8] = clamped[(w2 as usize) & 0x7FF];
+    dst[9] = clamped[((w2 >> 16) as usize) & 0x7FF];
+    dst[10] = clamped[((w2 >> 32) as usize) & 0x7FF];
+    dst[11] = clamped[((w2 >> 48) as usize) & 0x7FF];
 }
 
 /// Precomputed disparity-to-millimeter lookup table for `FREENECT_DEPTH_MM`.
@@ -299,12 +323,12 @@ impl DepthLut {
 
         let clamped = &self.raw_to_mm_clamped;
         for (src_chunk, dst_chunk) in input_raw
-            .as_chunks::<8>()
+            .as_chunks::<12>()
             .0
             .iter()
-            .zip(output_mm.as_chunks_mut::<8>().0.iter_mut())
+            .zip(output_mm.as_chunks_mut::<12>().0.iter_mut())
         {
-            map_8_raw_to_mm_into(clamped, src_chunk, dst_chunk);
+            map_12_raw_to_mm_into(clamped, src_chunk, dst_chunk);
         }
 
         Ok(())

@@ -28,8 +28,8 @@ mod live {
     use std::time::{Duration, Instant};
 
     use openkinect::{
-        DepthComputeMode, DepthPixels, DepthSource, DepthSourceOptions, OpenKinectError,
-        SensorGeneration, UsbDriverBackend, discover_devices, open_source,
+        ColorFormat, DepthComputeMode, DepthPixels, DepthSource, DepthSourceOptions,
+        OpenKinectError, SensorGeneration, UsbDriverBackend, discover_devices, open_source,
     };
 
     #[allow(clippy::struct_excessive_bools)]
@@ -39,6 +39,7 @@ mod live {
         registered_v1: bool,
         undistort_v2: bool,
         registered_v2: bool,
+        v2_color_format: ColorFormat,
         duration: Duration,
     }
 
@@ -48,6 +49,7 @@ mod live {
         let mut registered_v1 = false;
         let mut undistort_v2 = false;
         let mut registered_v2 = false;
+        let mut v2_color_format = ColorFormat::Bgrx32;
         let mut seconds = 5_u64;
 
         let mut args = std::env::args().skip(1);
@@ -61,6 +63,7 @@ mod live {
                 "--registered-v1" => registered_v1 = true,
                 "--undistort-v2" => undistort_v2 = true,
                 "--registered-v2" => registered_v2 = true,
+                "--rgba8" => v2_color_format = ColorFormat::Rgba8,
                 "--seconds" => {
                     if let Some(val) = args.next()
                         && let Ok(parsed) = val.parse::<u64>()
@@ -79,6 +82,7 @@ mod live {
             registered_v1,
             undistort_v2,
             registered_v2,
+            v2_color_format,
             duration: Duration::from_secs(seconds),
         }
     }
@@ -246,13 +250,14 @@ mod live {
         let cli = parse_args();
         let discovered = discover_devices(cli.usb)?;
         println!(
-            "Discovered {} Kinect device(s) (usb={:?}, v2_compute={:?}, v1_reg={}, v2_undistort={}, v2_reg={}):",
+            "Discovered {} Kinect device(s) (usb={:?}, v2_compute={:?}, v1_reg={}, v2_undistort={}, v2_reg={}, v2_color={:?}):",
             discovered.len(),
             cli.usb,
             cli.compute,
             cli.registered_v1,
             cli.undistort_v2,
             cli.registered_v2,
+            cli.v2_color_format,
         );
         for d in &discovered {
             println!("  {:?}[{}] serial={}", d.generation, d.index, d.serial);
@@ -271,6 +276,7 @@ mod live {
             enable_ir: true,
             v2_undistort_depth: cli.undistort_v2,
             v2_register_color_to_depth: cli.registered_v2,
+            v2_color_format: cli.v2_color_format,
             ..DepthSourceOptions::default()
         };
 

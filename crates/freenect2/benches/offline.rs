@@ -228,6 +228,77 @@ fn build_synthetic_tof_packet() -> (Vec<u8>, Vec<i16>) {
     (pkt, lut)
 }
 
+/// Build a noisy, slanted, multi-surface synthetic `ToF` packet spanning 0.9 m to 7.8 m with
+/// foreground/background depth jumps and realistic measurement noise so KDE benchmarks exercise
+/// the full phase range (not just flat synthetic bands).
+fn build_noisy_slanted_tof_packet() -> (Vec<u8>, Vec<i16>) {
+    let mut lut = vec![0_i16; DEPTH_LUT_SIZE];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = if i < 1024 {
+            i16::try_from(i).unwrap_or(0)
+        } else {
+            -i16::try_from(i - 1024).unwrap_or(0)
+        };
+    }
+
+    let freqs = [3.0_f64, 15.0, 2.0];
+    let phase_p = [
+        0.0_f64,
+        2.0 * std::f64::consts::PI / 3.0,
+        4.0 * std::f64::consts::PI / 3.0,
+    ];
+    let two_pi = 2.0 * std::f64::consts::PI;
+
+    let mut pkt = vec![0_u8; DEPTH_PACKET_BYTES];
+    let mut rng = 0x5EED_C0DE_1234_5678_u64;
+    for y in 0..DEPTH_HEIGHT {
+        for x in 1..(DEPTH_WIDTH - 1) {
+            let fx = (x as f64) / (DEPTH_WIDTH as f64);
+            let fy = (y as f64) / (DEPTH_HEIGHT as f64);
+            let depth_mm = if x > 140 && x < 260 && y > 110 && y < 290 {
+                950.0 + fx * 1100.0 + fy * 450.0
+            } else {
+                2200.0 + fx * 3400.0 + fy * 2100.0
+            };
+            let s_val = depth_mm / 625.0;
+            for (f, &freq) in freqs.iter().enumerate() {
+                let phi_f = ((s_val % freq) / freq) * two_pi;
+                for (p, &pp) in phase_p.iter().enumerate() {
+                    rng = rng
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let noise = ((rng >> 56) as f64 / 255.0 - 0.5) * 8.0;
+                    let sf = f * 3 + p;
+                    let sample = (105.0_f64 * (phi_f + pp).cos() + noise).round();
+                    #[allow(clippy::cast_possible_truncation)]
+                    let s_i16 = sample.clamp(-1023.0, 1023.0) as i16;
+                    let code = if s_i16 >= 0 {
+                        u16::try_from(s_i16).unwrap_or(0)
+                    } else {
+                        1024_u16 + u16::try_from(-s_i16).unwrap_or(0)
+                    };
+                    let row_base = sf * DEPTH_SUBFRAME_BYTES + y * DEPTH_SUBFRAME_ROW_BYTES;
+                    let col_perm = (x >> 2) + ((x & 3) << 7);
+                    let bit_pos = col_perm * 11;
+                    let byte_off = row_base + (bit_pos >> 3);
+                    let bit_shift = bit_pos & 7;
+                    let cur = u32::from(pkt[byte_off])
+                        | (u32::from(pkt[byte_off + 1]) << 8)
+                        | (u32::from(*pkt.get(byte_off + 2).unwrap_or(&0)) << 16);
+                    let val = cur | (u32::from(code & 0x7FF) << bit_shift);
+                    let le = val.to_le_bytes();
+                    pkt[byte_off] = le[0];
+                    pkt[byte_off + 1] = le[1];
+                    if let Some(b2) = pkt.get_mut(byte_off + 2) {
+                        *b2 = le[2];
+                    }
+                }
+            }
+        }
+    }
+    (pkt, lut)
+}
+
 fn run_synthetic_suite() -> Result<(), Box<dyn Error>> {
     let ir_params = IrCameraParams {
         fx: 365.456,
@@ -270,6 +341,7 @@ fn run_synthetic_suite() -> Result<(), Box<dyn Error>> {
     };
     let p0 = P0Tables::allocated();
     let (pkt, lut) = build_synthetic_tof_packet();
+    let (noisy_pkt, _) = build_noisy_slanted_tof_packet();
     let mut ir = vec![0.0_f32; DEPTH_PIXELS];
     let mut depth = vec![0.0_f32; DEPTH_PIXELS];
 
@@ -318,11 +390,28 @@ fn run_synthetic_suite() -> Result<(), Box<dyn Error>> {
         kde3.process(black_box(&pkt), black_box(&mut ir), black_box(&mut depth))?;
         Ok(())
     })?;
+    run_bench("tof_kde_cpu_noisy_slanted", 3, 15, || {
+        kde2.process(
+            black_box(&noisy_pkt),
+            black_box(&mut ir),
+            black_box(&mut depth),
+        )?;
+        Ok(())
+    })?;
+    run_bench("tof_kde_cpu_noisy_3hyp", 3, 15, || {
+        kde3.process(
+            black_box(&noisy_pkt),
+            black_box(&mut ir),
+            black_box(&mut depth),
+        )?;
+        Ok(())
+    })?;
 
     let mut reg = Registration::new(ir_params, color_params)?;
     let mut undist = vec![0.0_f32; DEPTH_PIXELS];
     let mut registered = vec![0_u8; REGISTERED_FRAME_BYTES];
     let mut bigdepth = vec![0.0_f32; BIGDEPTH_PIXELS];
+    let mut xyz_out = vec![[0.0_f32; 3]; DEPTH_PIXELS];
     let rgb_buf = vec![0x80_u8; COLOR_FRAME_BYTES];
     run_bench("registration_undistort_synthetic", 3, 30, || {
         reg.undistort_depth(black_box(&depth), black_box(&mut undist))?;
@@ -340,6 +429,18 @@ fn run_synthetic_suite() -> Result<(), Box<dyn Error>> {
         )?;
         Ok(())
     })?;
+    run_bench("registration_apply_filt_nobd_synth", 3, 20, || {
+        reg.apply(
+            black_box(&rgb_buf),
+            black_box(&depth),
+            black_box(&mut undist),
+            black_box(&mut registered),
+            true,
+            None,
+            None,
+        )?;
+        Ok(())
+    })?;
     run_bench("registration_apply_unfiltered_synthetic", 3, 20, || {
         reg.apply(
             black_box(&rgb_buf),
@@ -350,6 +451,10 @@ fn run_synthetic_suite() -> Result<(), Box<dyn Error>> {
             None,
             None,
         )?;
+        Ok(())
+    })?;
+    run_bench("registration_points_xyz_synth", 3, 30, || {
+        reg.get_points_xyz_into(black_box(&undist), black_box(&mut xyz_out))?;
         Ok(())
     })?;
 
@@ -366,6 +471,10 @@ fn run_synthetic_suite() -> Result<(), Box<dyn Error>> {
                 gpu.load_lookup_table(&lut)?;
                 run_bench("tof_wgpu_process_synthetic", 3, 15, || {
                     gpu.process(black_box(&pkt), black_box(&mut ir), black_box(&mut depth))?;
+                    Ok(())
+                })?;
+                run_bench("tof_wgpu_depth_only_synthetic", 3, 15, || {
+                    gpu.process_depth_only(black_box(&pkt), black_box(&mut depth))?;
                     Ok(())
                 })?;
 
@@ -406,6 +515,31 @@ fn run_synthetic_suite() -> Result<(), Box<dyn Error>> {
                         true,
                         None,
                         None,
+                    )?;
+                    Ok(())
+                })?;
+                run_bench("wgpu_fused_tof_undist_synth", 3, 20, || {
+                    gpu_reg.process_tof_and_undistort(
+                        &mut gpu,
+                        black_box(&pkt),
+                        None,
+                        black_box(&mut undist),
+                    )?;
+                    Ok(())
+                })?;
+                let mut cdm = vec![0_i32; DEPTH_PIXELS];
+                run_bench("wgpu_fused_tof_cdm_gather_synth", 3, 20, || {
+                    gpu_reg.process_tof_and_color_depth_map(
+                        &mut gpu,
+                        black_box(&pkt),
+                        None,
+                        black_box(&mut undist),
+                        black_box(&mut cdm),
+                    )?;
+                    Registration::gather_registered_rgb_from_cdm(
+                        black_box(&cdm),
+                        black_box(&rgb_buf),
+                        black_box(&mut registered),
                     )?;
                     Ok(())
                 })?;
@@ -544,6 +678,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         )?;
         Ok(())
     })?;
+    run_bench("registration_apply_filt_nobd", 10, 80, || {
+        reg.apply(
+            black_box(&ref_rgb),
+            black_box(&ref_depth),
+            black_box(&mut undist),
+            black_box(&mut reg_bgrx),
+            true,
+            None,
+            None,
+        )?;
+        Ok(())
+    })?;
     run_bench("registration_apply_unfiltered", 10, 80, || {
         reg.apply(
             black_box(&ref_rgb),
@@ -554,6 +700,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             None,
             None,
         )?;
+        Ok(())
+    })?;
+    let mut xyz_out = vec![[0.0_f32; 3]; DEPTH_PIXELS];
+    run_bench("registration_points_xyz", 10, 80, || {
+        reg.get_points_xyz_into(black_box(&undist), black_box(&mut xyz_out))?;
         Ok(())
     })?;
 
@@ -574,6 +725,36 @@ fn main() -> Result<(), Box<dyn Error>> {
                         black_box(&ir_pkt),
                         black_box(&mut ir_out),
                         black_box(&mut depth_out),
+                    )?;
+                    Ok(())
+                })?;
+                run_bench("tof_wgpu_depth_only", 10, 100, || {
+                    gpu.process_depth_only(black_box(&ir_pkt), black_box(&mut depth_out))?;
+                    Ok(())
+                })?;
+                let mut gpu_reg =
+                    WgpuRegistration::from_depth_processor(&gpu, ir_params, color_params)?;
+                run_bench("wgpu_fused_tof_undist", 10, 80, || {
+                    gpu_reg.process_tof_and_undistort(
+                        &mut gpu,
+                        black_box(&ir_pkt),
+                        None,
+                        black_box(&mut undist),
+                    )?;
+                    Ok(())
+                })?;
+                run_bench("wgpu_fused_tof_cdm_gather", 10, 80, || {
+                    gpu_reg.process_tof_and_color_depth_map(
+                        &mut gpu,
+                        black_box(&ir_pkt),
+                        None,
+                        black_box(&mut undist),
+                        black_box(&mut color_depth_map),
+                    )?;
+                    Registration::gather_registered_rgb_from_cdm(
+                        black_box(&color_depth_map),
+                        black_box(&ref_rgb),
+                        black_box(&mut reg_bgrx),
                     )?;
                     Ok(())
                 })?;

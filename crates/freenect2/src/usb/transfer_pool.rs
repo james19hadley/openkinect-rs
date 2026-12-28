@@ -46,8 +46,10 @@ impl TransferPoolConfig {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             Self {
-                rgb_num_xfers: 8,
-                rgb_xfer_size: 0x2_0000,
+                // `4 x 512 KiB = 2 MiB` ring: a typical `1920x1080` JPEG (`~220-350 KiB`) completes
+                // in a single short-terminated bulk transfer instead of 2-3 `128 KiB` transfers.
+                rgb_num_xfers: 4,
+                rgb_xfer_size: 0x8_0000,
                 ir_num_xfers: 16,
                 ir_pkts_per_xfer: 24,
                 ir_pkt_size,
@@ -746,44 +748,51 @@ mod rusb_impl {
             if user_data.is_null() {
                 return;
             }
-            // Clone the `Arc<TransferPoolShared>` BEFORE touching `in_flight[idx]` so `Drop`
-            // can never free `shared` / `cookies` / `submit_cancel_guard` / `retired_cv` while
-            // this callback is still notifying or unlocking `_guard`.
-            let (shared, idx) = {
+            // Clone the `Arc<TransferPoolShared>` once into `retire_guard` BEFORE touching
+            // `in_flight[idx]` so `Drop` can never free `shared` / `cookies` / `submit_cancel_guard`
+            // / `retired_cv` while this callback is still notifying or unlocking `_guard`.
+            let mut retire_guard = {
                 // SAFETY: `user_data` points to a valid `TransferCookie` in `TransferPool::cookies`.
                 let cookie = unsafe { &*(user_data.cast::<TransferCookie>()) };
-                (Arc::clone(&cookie.shared), cookie.index)
+                RetireGuard {
+                    shared: Arc::clone(&cookie.shared),
+                    idx: cookie.index,
+                    armed: true,
+                }
             };
-            let mut retire_guard = RetireGuard {
-                shared: Arc::clone(&shared),
-                idx,
-                armed: true,
-            };
+            let idx = retire_guard.idx;
 
             if status == ffi::constants::LIBUSB_TRANSFER_CANCELLED {
-                if shared.enable_submit.load(Ordering::Acquire) {
-                    shared.device_dead.store(true, Ordering::Release);
+                if retire_guard.shared.enable_submit.load(Ordering::Acquire) {
+                    retire_guard
+                        .shared
+                        .device_dead
+                        .store(true, Ordering::Release);
                 }
                 return;
             }
 
             if status == ffi::constants::LIBUSB_TRANSFER_NO_DEVICE {
-                shared.device_dead.store(true, Ordering::Release);
+                retire_guard
+                    .shared
+                    .device_dead
+                    .store(true, Ordering::Release);
                 return;
             }
 
-            if shared.enable_submit.load(Ordering::Acquire) {
+            if retire_guard.shared.enable_submit.load(Ordering::Acquire) {
                 // SAFETY: `xfer_ptr` is retired from `libusb`, non-null, and belongs to `shared`.
-                unsafe { process_completed_transfer(xfer_ptr.cast_const(), &shared) };
+                unsafe { process_completed_transfer(xfer_ptr.cast_const(), &retire_guard.shared) };
             }
 
-            let _guard = shared
+            let _guard = retire_guard
+                .shared
                 .submit_cancel_guard
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !shared.enable_submit.load(Ordering::Acquire) {
-                shared.in_flight[idx].store(false, Ordering::Release);
-                shared.retired_cv.notify_all();
+            if !retire_guard.shared.enable_submit.load(Ordering::Acquire) {
+                retire_guard.shared.in_flight[idx].store(false, Ordering::Release);
+                retire_guard.shared.retired_cv.notify_all();
                 retire_guard.armed = false;
                 return;
             }
@@ -794,10 +803,13 @@ mod rusb_impl {
                 retire_guard.armed = false;
             } else {
                 if rc == ffi::constants::LIBUSB_ERROR_NO_DEVICE {
-                    shared.device_dead.store(true, Ordering::Release);
+                    retire_guard
+                        .shared
+                        .device_dead
+                        .store(true, Ordering::Release);
                 }
-                shared.in_flight[idx].store(false, Ordering::Release);
-                shared.retired_cv.notify_all();
+                retire_guard.shared.in_flight[idx].store(false, Ordering::Release);
+                retire_guard.shared.retired_cv.notify_all();
                 retire_guard.armed = false;
             }
         }));
@@ -893,6 +905,15 @@ mod tests {
         assert_eq!(defaults.ir_pkt_size, 0x8400);
         assert!(defaults.rgb_num_xfers > 0 && defaults.rgb_xfer_size > 0);
         assert!(defaults.ir_num_xfers > 0 && defaults.ir_pkts_per_xfer > 0);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert_eq!(defaults.rgb_num_xfers, 4);
+            assert_eq!(defaults.rgb_xfer_size, 0x8_0000);
+            assert_eq!(
+                defaults.rgb_num_xfers * defaults.rgb_xfer_size,
+                2 * 1024 * 1024
+            );
+        }
 
         let mut env = HashMap::new();
         env.insert("LIBFREENECT2_RGB_TRANSFER_SIZE", "32768");

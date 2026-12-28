@@ -29,9 +29,11 @@ pub use control::{
     MIN_IR_MAX_ISO_PACKET_SIZE, USB_REQ_SET_FEATURE, USB_REQ_SET_ISOCH_DELAY, USB_REQ_SET_SEL,
     UsbControl, parse_ss_endpoint_companion_wbytes_per_interval,
 };
+#[cfg(feature = "wgpu")]
+pub use device::WgpuDepthOutputMode;
 pub use device::{
-    ColorFrame, DepthFrame, DepthProcessorBackend, DeviceCalibration, DeviceController,
-    DeviceState, StreamStats,
+    ColorFrame, ColorFrameSwap, DepthFrame, DepthFrameSwap, DepthProcessorBackend,
+    DeviceCalibration, DeviceController, DeviceState, PacketDropPolicy, StreamStats,
 };
 #[cfg(any(feature = "rusb", feature = "nusb"))]
 pub use device::{Freenect2Context, Freenect2Device, UsbBackend};

@@ -11,7 +11,7 @@ use crate::types::{
     DEPTH_HEIGHT, DEPTH_MM_MAX_VALUE, DEPTH_MM_NO_VALUE, DEPTH_MM_TABLE_LEN, DEPTH_PIXELS,
     DEPTH_RAW_MAX_VALUE, DEPTH_WIDTH,
 };
-use crate::unpack::for_each_8_pixels_11bit;
+use crate::unpack::unpack_8_pixels;
 
 /// Polynomial registration coefficients returned by Kinect firmware (`freenect_reg_info`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,9 +89,44 @@ pub struct RegPadInfo {
 
 /// Invalid entry marker in `scratch_map` (`>= DEPTH_PIXELS`).
 const MAP_INVALID: u32 = u32::MAX;
-/// Out-of-bounds `row_off` sentinel in `rectify_x_row_off`: for any `nx in 0..640`,
+/// Out-of-bounds `row_off` sentinel in `RectifyLookup::Full`: for any `nx in 0..640`,
 /// `ROW_OFF_INVALID.wrapping_add(nx) < 0`, which fails the single unsigned `< DEPTH_PIXELS` test.
 const ROW_OFF_INVALID: i32 = i32::MIN;
+/// Sentinel shift for invalid raw/mm depths (`0` or `>= 10_000`) in `Compact` mode:
+/// with `tab_x in 0..=0x000F_FFFF`, `tab_x + INVALID_SHIFT` is always `<= -0x1FF0_0001 < -255`.
+const INVALID_SHIFT: i32 = -0x2000_0000;
+/// Power-of-two depth-to-shift LUT size (`16_384` entries = 64 KiB) for branchless `& 0x3FFF`
+/// lookup whenever all pixels in a row are `< 16_384` (true for every real Kinect v1 frame).
+const MAP_SHIFT_LUT_LEN: usize = 16_384;
+const MAP_SHIFT_LUT_MASK: usize = MAP_SHIFT_LUT_LEN - 1;
+/// Bit mask for lossless 20-bit `tab_x` (`0..=327_680 < 2^19`) in `RectifyLookup::Compact`.
+const COMPACT_TAB_X_MASK: u32 = 0x000F_FFFF;
+/// Bit shift for `cy_clamped` (`0..=480`) in `RectifyLookup::Compact`.
+const COMPACT_CY_SHIFT: u32 = 20;
+/// Out-of-bounds row sentinel in `RectifyLookup::Compact`: `480 * 640 + nx >= DEPTH_PIXELS`.
+#[allow(clippy::cast_possible_truncation)]
+const COMPACT_CY_INVALID: u32 = DEPTH_HEIGHT as u32;
+/// 16-lane L1-hot dummy sink (32 bytes = half a cache line) appended to `scratch_z_buffer` so
+/// invalid/OOB pixels in Pass 1 write harmlessly to `DEPTH_PIXELS + (x & 15)` without branch
+/// mispredictions or store-forwarding stalls across stride-2 even/odd passes (8 lanes per pass).
+const Z_SINK_LANES: usize = 16;
+/// Power-of-two backing length (`524_288` `u16`s = 1 MiB virtual, upper 434 KiB untouched zero
+/// pages) so `scratch_z` indexing uses a single `& SCRATCH_Z_MASK` without bounds checks or
+/// `cmp+cmov` clamping. `MAP_INVALID & SCRATCH_Z_MASK` lands on the permanently zeroed final slot.
+const SCRATCH_Z_LEN: usize = 1 << 19;
+const SCRATCH_Z_MASK: usize = SCRATCH_Z_LEN - 1;
+const Z_SINK_END: usize = DEPTH_PIXELS + Z_SINK_LANES;
+
+/// Compact (`1.23 MiB`, L2-resident) or full (`2.46 MiB`) precomputed rectification lookup table.
+///
+/// For `Compact`, `tab_x` is `0..=327_680` (19 bits) and `cy` is `0..=480` (9 bits). Packing
+/// `(cy_clamped << 20) | tab_x_u32` preserves the exact `327_680` OOB sentinel while fitting inside
+/// 1.25 MiB L2 cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RectifyLookup {
+    Compact(Box<[u32]>),
+    Full(Box<[(i32, i32)]>),
+}
 
 /// Precomputed streaming row schedule for [`Registration::map_rgb_to_depth`].
 ///
@@ -111,6 +146,10 @@ struct MapRowSchedule {
     ring_rows: usize,
     /// Bitmask (`ring_rows - 1`) when `ring_rows` is a power of two `< DEPTH_HEIGHT`, else `usize::MAX`.
     ring_mask: usize,
+    /// True if depth row `y` has any pixel with `cy == DEPTH_HEIGHT - 1` (the only rows that can
+    /// ever reference the final RGB pixel `DEPTH_PIXELS - 1`, where a 4-byte RGB load would cross
+    /// the end of `rgb_raw`).
+    row_may_hit_last_rgb: [bool; DEPTH_HEIGHT],
 }
 
 impl MapRowSchedule {
@@ -141,22 +180,29 @@ impl MapRowSchedule {
         }
 
         let mut row_ready_at = [0_u16; DEPTH_HEIGHT];
-        for (y, (ready_slot, row)) in row_ready_at
+        let mut row_may_hit_last_rgb = [false; DEPTH_HEIGHT];
+        for (y, ((ready_slot, hits_last), row)) in row_ready_at
             .iter_mut()
+            .zip(row_may_hit_last_rgb.iter_mut())
             .zip(rectify_table.as_chunks::<DEPTH_WIDTH>().0.iter())
             .enumerate()
         {
             #[allow(clippy::cast_possible_truncation)]
             let mut ready = y as u16;
+            let mut may_last = false;
             for &[_, tab_y] in row {
                 if let Ok(cy_raw) = usize::try_from(tab_y)
                     && let Some(cy) = cy_raw.checked_sub(target_offset_rows)
                     && cy < DEPTH_HEIGHT
                 {
                     ready = ready.max(last_writer[cy]);
+                    if cy == DEPTH_HEIGHT - 1 {
+                        may_last = true;
+                    }
                 }
             }
             *ready_slot = ready;
+            *hits_last = may_last;
         }
 
         // Bucket RGB rows by `first_writer[cy]` in CSR layout.
@@ -211,6 +257,7 @@ impl MapRowSchedule {
             clear_rows,
             ring_rows,
             ring_mask,
+            row_may_hit_last_rgb,
         }
     }
 
@@ -258,9 +305,10 @@ pub struct Registration {
     const_shift: f64,
     depth_lut: DepthLut,
     depth_to_rgb_shift: Box<[i32]>,
-    raw_mm_shift: Box<[(u16, i32); DEPTH_RAW_MAX_VALUE]>,
+    map_depth_shift: Box<[i32]>,
+    raw_mm_shift: Box<[u64; DEPTH_RAW_MAX_VALUE]>,
     rectify_table: Vec<[i32; 2]>,
-    rectify_x_row_off: Box<[(i32, i32)]>,
+    rectify_lookup: RectifyLookup,
     map_schedule: MapRowSchedule,
     scratch_map: Box<[u32]>,
     scratch_z_buffer: Box<[u16]>,
@@ -277,41 +325,71 @@ impl Registration {
     ) -> Self {
         let depth_lut = DepthLut::new(&zero_plane_info, const_shift);
         let depth_to_rgb_shift = build_depth_to_rgb_shift(&zero_plane_info);
+        let mut map_depth_shift = vec![INVALID_SHIFT; MAP_SHIFT_LUT_LEN].into_boxed_slice();
+        map_depth_shift[1..DEPTH_MM_TABLE_LEN]
+            .copy_from_slice(&depth_to_rgb_shift[1..DEPTH_MM_TABLE_LEN]);
         let rectify_table = build_registration_table(&reg_info);
         let raw_table = depth_lut.raw_to_mm_table();
-        let mut raw_mm_shift = Box::new([(0_u16, 0_i32); DEPTH_RAW_MAX_VALUE]);
+        let invalid_entry = u64::from(INVALID_SHIFT.cast_unsigned()) << 32;
+        let mut raw_mm_shift = Box::new([invalid_entry; DEPTH_RAW_MAX_VALUE]);
         for (dst, &mm) in raw_mm_shift.iter_mut().zip(raw_table.iter()) {
             if mm != DEPTH_MM_NO_VALUE && mm < DEPTH_MM_MAX_VALUE {
-                *dst = (mm, depth_to_rgb_shift[usize::from(mm)]);
+                let shift = depth_to_rgb_shift[usize::from(mm)];
+                *dst = u64::from(mm) | (u64::from(shift.cast_unsigned()) << 32);
             }
         }
 
-        let target_offset =
-            i64::try_from(DEPTH_HEIGHT).unwrap_or(480) * i64::from(reg_pad_info.start_lines);
-        let width_i64 = i64::try_from(DEPTH_WIDTH).unwrap_or(640);
-        let pixels_i64 = i64::try_from(DEPTH_PIXELS).unwrap_or(307_200);
-        let rectify_x_row_off = rectify_table
-            .iter()
-            .map(|&[tab_x, tab_y]| {
-                if tab_y < 0 {
-                    return (tab_x, ROW_OFF_INVALID);
-                }
-                let off = i64::from(tab_y) * width_i64 - target_offset;
-                if off < -width_i64 || off >= pixels_i64 {
-                    (tab_x, ROW_OFF_INVALID)
-                } else {
-                    #[allow(clippy::cast_possible_truncation)]
-                    (tab_x, off as i32)
-                }
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let can_compact = reg_pad_info.start_lines == 0
+            && rectify_table
+                .iter()
+                .all(|&[tab_x, _]| (0..=0x000F_FFFF_i32).contains(&tab_x));
+        let rectify_lookup = if can_compact {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let height_i32 = DEPTH_HEIGHT as i32;
+            let compact = rectify_table
+                .iter()
+                .map(|&[tab_x, tab_y]| {
+                    let cy = if (0..height_i32).contains(&tab_y) {
+                        tab_y.cast_unsigned()
+                    } else {
+                        COMPACT_CY_INVALID
+                    };
+                    (cy << COMPACT_CY_SHIFT) | tab_x.cast_unsigned()
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            RectifyLookup::Compact(compact)
+        } else {
+            let target_offset =
+                i64::try_from(DEPTH_HEIGHT).unwrap_or(480) * i64::from(reg_pad_info.start_lines);
+            let width_i64 = i64::try_from(DEPTH_WIDTH).unwrap_or(640);
+            let pixels_i64 = i64::try_from(DEPTH_PIXELS).unwrap_or(307_200);
+            let full = rectify_table
+                .iter()
+                .map(|&[tab_x, tab_y]| {
+                    if tab_y < 0 {
+                        return (tab_x, ROW_OFF_INVALID);
+                    }
+                    let off = i64::from(tab_y) * width_i64 - target_offset;
+                    if off < -width_i64 || off >= pixels_i64 {
+                        (tab_x, ROW_OFF_INVALID)
+                    } else {
+                        #[allow(clippy::cast_possible_truncation)]
+                        (tab_x, off as i32)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            RectifyLookup::Full(full)
+        };
 
         let target_offset_rows = DEPTH_HEIGHT * usize::from(reg_pad_info.start_lines);
         let map_schedule = MapRowSchedule::build(&rectify_table, target_offset_rows);
         let scratch_map =
             vec![MAP_INVALID; map_schedule.ring_rows * DEPTH_WIDTH].into_boxed_slice();
-        let scratch_z_buffer = vec![u16::MAX; DEPTH_PIXELS].into_boxed_slice();
+        // Zero-initialized (`alloc_zeroed`) so the untouched power-of-two tail `[DEPTH_PIXELS..]`
+        // stays mapped to zero pages and `scratch_z[MAP_INVALID & SCRATCH_Z_MASK] == 0`.
+        let scratch_z_buffer = vec![0_u16; SCRATCH_Z_LEN].into_boxed_slice();
 
         Self {
             reg_info,
@@ -320,9 +398,10 @@ impl Registration {
             const_shift,
             depth_lut,
             depth_to_rgb_shift,
+            map_depth_shift,
             raw_mm_shift,
             rectify_table,
-            rectify_x_row_off,
+            rectify_lookup,
             map_schedule,
             scratch_map,
             scratch_z_buffer,
@@ -386,6 +465,7 @@ impl Registration {
         output_mm: &mut [u16],
     ) -> Result<(), FreenectError> {
         const EXPECTED_PACKED_BYTES: usize = DEPTH_PIXELS * 11 / 8;
+        const PACKED_ROW_BYTES: usize = DEPTH_WIDTH * 11 / 8;
 
         let out_actual = output_mm.len();
         let Ok(out_arr) = <&mut [u16; DEPTH_PIXELS]>::try_from(output_mm) else {
@@ -403,19 +483,27 @@ impl Registration {
 
         out_arr.fill(DEPTH_MM_NO_VALUE);
         let raw_lut = &self.raw_mm_shift;
-        let rect = &self.rectify_x_row_off[..DEPTH_PIXELS];
+        let in_rows = input_packed[..EXPECTED_PACKED_BYTES]
+            .as_chunks::<PACKED_ROW_BYTES>()
+            .0;
 
-        for (in_chunk, rect_chunk) in input_packed[..EXPECTED_PACKED_BYTES]
-            .as_chunks::<11>()
-            .0
-            .iter()
-            .zip(rect.as_chunks::<8>().0.iter())
-        {
-            for_each_8_pixels_11bit(in_chunk, |lane, raw| {
-                let (metric_depth, shift) = raw_lut[raw & 0x7FF];
-                let (tab_x, row_off) = rect_chunk[lane];
-                scatter_reg_pixel(tab_x, row_off, metric_depth, shift, out_arr);
-            });
+        let mut raw_row = [0_u16; DEPTH_WIDTH];
+
+        match &self.rectify_lookup {
+            RectifyLookup::Compact(rect) => {
+                let rect_rows = rect[..DEPTH_PIXELS].as_chunks::<DEPTH_WIDTH>().0;
+                for (in_row, rect_row) in in_rows.iter().zip(rect_rows.iter()) {
+                    unpack_packed_row_11bit(in_row, &mut raw_row);
+                    scatter_reg_row_compact(&raw_row, rect_row, raw_lut, out_arr);
+                }
+            }
+            RectifyLookup::Full(rect) => {
+                let rect_rows = rect[..DEPTH_PIXELS].as_chunks::<DEPTH_WIDTH>().0;
+                for (in_row, rect_row) in in_rows.iter().zip(rect_rows.iter()) {
+                    unpack_packed_row_11bit(in_row, &mut raw_row);
+                    scatter_reg_row_full(&raw_row, rect_row, raw_lut, out_arr);
+                }
+            }
         }
 
         Ok(())
@@ -452,11 +540,21 @@ impl Registration {
 
         out_arr.fill(DEPTH_MM_NO_VALUE);
         let raw_lut = &self.raw_mm_shift;
-        let rect = &self.rectify_x_row_off[..DEPTH_PIXELS];
+        let raw_rows = input_raw.as_chunks::<DEPTH_WIDTH>().0;
 
-        for (&raw, &(tab_x, row_off)) in input_raw.iter().zip(rect.iter()) {
-            let (metric_depth, shift) = raw_lut[usize::from(raw) & 0x7FF];
-            scatter_reg_pixel(tab_x, row_off, metric_depth, shift, out_arr);
+        match &self.rectify_lookup {
+            RectifyLookup::Compact(rect) => {
+                let rect_rows = rect[..DEPTH_PIXELS].as_chunks::<DEPTH_WIDTH>().0;
+                for (raw_row, rect_row) in raw_rows.iter().zip(rect_rows.iter()) {
+                    scatter_reg_row_compact(raw_row, rect_row, raw_lut, out_arr);
+                }
+            }
+            RectifyLookup::Full(rect) => {
+                let rect_rows = rect[..DEPTH_PIXELS].as_chunks::<DEPTH_WIDTH>().0;
+                for (raw_row, rect_row) in raw_rows.iter().zip(rect_rows.iter()) {
+                    scatter_reg_row_full(raw_row, rect_row, raw_lut, out_arr);
+                }
+            }
         }
 
         Ok(())
@@ -524,88 +622,88 @@ impl Registration {
         rgb_raw: &[u8],
         rgb_registered: &mut [u8],
     ) -> Result<(), FreenectError> {
-        let Ok(depth_arr) = <&[u16; DEPTH_PIXELS]>::try_from(depth_mm) else {
-            return Err(FreenectError::InvalidBufferLength {
-                expected: DEPTH_PIXELS,
-                actual: depth_mm.len(),
-            });
-        };
-        let rgb_in = rgb_bytes_as_pixels(rgb_raw)?;
-        let rgb_out = rgb_bytes_as_pixels_mut(rgb_registered)?;
-        let Ok(depth_to_rgb_shift) =
-            <&[i32; DEPTH_MM_TABLE_LEN]>::try_from(self.depth_to_rgb_shift.as_ref())
-        else {
-            return Err(FreenectError::InvalidBufferLength {
-                expected: DEPTH_MM_TABLE_LEN,
-                actual: self.depth_to_rgb_shift.len(),
-            });
-        };
-        let Ok(scratch_z) = <&mut [u16; DEPTH_PIXELS]>::try_from(self.scratch_z_buffer.as_mut())
-        else {
-            return Err(FreenectError::InvalidBufferLength {
-                expected: DEPTH_PIXELS,
-                actual: self.scratch_z_buffer.len(),
-            });
-        };
+        let depth_arr = try_array_ref::<u16, DEPTH_PIXELS>(depth_mm)?;
+        let rgb_in = rgb_bytes_ref(rgb_raw)?;
+        let rgb_out = rgb_bytes_mut(rgb_registered)?;
+        let depth_to_rgb_shift =
+            try_array_ref::<i32, DEPTH_MM_TABLE_LEN>(self.depth_to_rgb_shift.as_ref())?;
+        let map_depth_shift =
+            try_array_ref::<i32, MAP_SHIFT_LUT_LEN>(self.map_depth_shift.as_ref())?;
+        let scratch_z = try_array_mut::<u16, SCRATCH_Z_LEN>(self.scratch_z_buffer.as_mut())?;
 
         let schedule = &self.map_schedule;
         let scratch_map_rows = self.scratch_map.as_chunks_mut::<DEPTH_WIDTH>().0;
         let depth_rows = depth_arr.as_chunks::<DEPTH_WIDTH>().0;
-        let rgb_out_rows = rgb_out.as_chunks_mut::<DEPTH_WIDTH>().0;
-        let mut next_emit_y = 0_usize;
+        let rgb_out_rows = rgb_out.as_chunks_mut::<{ DEPTH_WIDTH * 3 }>().0;
 
         if self.reg_pad_info.start_lines == 0 {
-            let rect_rows = self.rectify_x_row_off[..DEPTH_PIXELS]
-                .as_chunks::<DEPTH_WIDTH>()
-                .0;
-            for y in 0..DEPTH_HEIGHT {
-                clear_z_rows_for_depth_row(schedule, y, scratch_z);
-                let slot = schedule.ring_slot(y);
-                populate_map_row_zero_pad(
-                    &depth_rows[y],
-                    &rect_rows[y],
-                    depth_to_rgb_shift,
-                    scratch_z,
-                    &mut scratch_map_rows[slot],
-                );
-                emit_ready_rgb_rows(
-                    schedule,
-                    y,
-                    &mut next_emit_y,
-                    scratch_map_rows,
-                    depth_rows,
-                    scratch_z,
-                    rgb_in,
-                    rgb_out_rows,
-                );
+            match &self.rectify_lookup {
+                RectifyLookup::Compact(rect) => {
+                    let rect_rows = rect[..DEPTH_PIXELS].as_chunks::<DEPTH_WIDTH>().0;
+                    let mut shift_row = [0_i32; DEPTH_WIDTH];
+                    stream_map_rgb_rows(
+                        schedule,
+                        depth_rows,
+                        scratch_z,
+                        scratch_map_rows,
+                        rgb_in,
+                        rgb_out_rows,
+                        |y, z, map_row| {
+                            populate_map_row_compact(
+                                &depth_rows[y],
+                                &rect_rows[y],
+                                map_depth_shift,
+                                &mut shift_row,
+                                z,
+                                map_row,
+                            );
+                        },
+                    );
+                }
+                RectifyLookup::Full(rect) => {
+                    let rect_rows = rect[..DEPTH_PIXELS].as_chunks::<DEPTH_WIDTH>().0;
+                    stream_map_rgb_rows(
+                        schedule,
+                        depth_rows,
+                        scratch_z,
+                        scratch_map_rows,
+                        rgb_in,
+                        rgb_out_rows,
+                        |y, z, map_row| {
+                            populate_map_row_zero_pad_full(
+                                &depth_rows[y],
+                                &rect_rows[y],
+                                depth_to_rgb_shift,
+                                z,
+                                map_row,
+                            );
+                        },
+                    );
+                }
             }
         } else {
             let target_offset = DEPTH_HEIGHT * usize::from(self.reg_pad_info.start_lines);
             let rect_rows = self.rectify_table[..DEPTH_PIXELS]
                 .as_chunks::<DEPTH_WIDTH>()
                 .0;
-            for y in 0..DEPTH_HEIGHT {
-                clear_z_rows_for_depth_row(schedule, y, scratch_z);
-                let slot = schedule.ring_slot(y);
-                populate_map_row_padded(
-                    &depth_rows[y],
-                    &rect_rows[y],
-                    depth_to_rgb_shift,
-                    target_offset,
-                    scratch_z,
-                    &mut scratch_map_rows[slot],
-                );
-                emit_ready_rgb_rows(
-                    schedule,
-                    y,
-                    &mut next_emit_y,
-                    scratch_map_rows,
-                    depth_rows,
-                    scratch_z,
-                    rgb_in,
-                    rgb_out_rows,
-                );
-            }
+            stream_map_rgb_rows(
+                schedule,
+                depth_rows,
+                scratch_z,
+                scratch_map_rows,
+                rgb_in,
+                rgb_out_rows,
+                |y, z, map_row| {
+                    populate_map_row_padded(
+                        &depth_rows[y],
+                        &rect_rows[y],
+                        depth_to_rgb_shift,
+                        target_offset,
+                        z,
+                        map_row,
+                    );
+                },
+            );
         }
 
         Ok(())
@@ -613,37 +711,76 @@ impl Registration {
 }
 
 #[inline]
-fn rgb_bytes_as_pixels(buf: &[u8]) -> Result<&[[u8; 3]; DEPTH_PIXELS], FreenectError> {
-    const RGB_BYTES: usize = DEPTH_PIXELS * 3;
-    let (chunks, rem) = buf.as_chunks::<3>();
-    if !rem.is_empty() {
-        return Err(FreenectError::InvalidBufferLength {
-            expected: RGB_BYTES,
-            actual: buf.len(),
-        });
+#[allow(clippy::too_many_arguments)]
+fn stream_map_rgb_rows(
+    schedule: &MapRowSchedule,
+    depth_rows: &[[u16; DEPTH_WIDTH]],
+    scratch_z: &mut [u16; SCRATCH_Z_LEN],
+    scratch_map_rows: &mut [[u32; DEPTH_WIDTH]],
+    rgb_in: &[u8; DEPTH_PIXELS * 3],
+    rgb_out_rows: &mut [[u8; DEPTH_WIDTH * 3]],
+    mut populate_row: impl FnMut(usize, &mut [u16; SCRATCH_Z_LEN], &mut [u32; DEPTH_WIDTH]),
+) {
+    let last_off = (DEPTH_PIXELS - 1) * 3;
+    let last_rgb = u32::from(rgb_in[last_off])
+        | (u32::from(rgb_in[last_off + 1]) << 8)
+        | (u32::from(rgb_in[last_off + 2]) << 16);
+    let mut next_emit_y = 0_usize;
+    for y in 0..DEPTH_HEIGHT {
+        clear_z_rows_for_depth_row(schedule, y, scratch_z);
+        let slot = schedule.ring_slot(y);
+        populate_row(y, scratch_z, &mut scratch_map_rows[slot]);
+        // Zero the 8 dummy sink lanes so `wz.wrapping_sub(1) < scratch_z[z_idx]` rejects every
+        // invalid/OOB pixel (`z_idx in DEPTH_PIXELS..Z_SINK_END`, `scratch_z[z_idx] == 0`)
+        // in Pass 2 without an extra `cindex < DEPTH_PIXELS` check.
+        scratch_z[DEPTH_PIXELS..Z_SINK_END].fill(0);
+        emit_ready_rgb_rows(
+            schedule,
+            y,
+            &mut next_emit_y,
+            scratch_map_rows,
+            depth_rows,
+            scratch_z,
+            rgb_in,
+            last_rgb,
+            rgb_out_rows,
+        );
     }
-    <&[[u8; 3]; DEPTH_PIXELS]>::try_from(chunks).map_err(|_| FreenectError::InvalidBufferLength {
+}
+
+#[inline]
+fn try_array_ref<T, const N: usize>(slice: &[T]) -> Result<&[T; N], FreenectError> {
+    <&[T; N]>::try_from(slice).map_err(|_| FreenectError::InvalidBufferLength {
+        expected: N,
+        actual: slice.len(),
+    })
+}
+
+#[inline]
+fn try_array_mut<T, const N: usize>(slice: &mut [T]) -> Result<&mut [T; N], FreenectError> {
+    let actual = slice.len();
+    <&mut [T; N]>::try_from(slice).map_err(|_| FreenectError::InvalidBufferLength {
+        expected: N,
+        actual,
+    })
+}
+
+#[inline]
+fn rgb_bytes_ref(buf: &[u8]) -> Result<&[u8; DEPTH_PIXELS * 3], FreenectError> {
+    const RGB_BYTES: usize = DEPTH_PIXELS * 3;
+    <&[u8; RGB_BYTES]>::try_from(buf).map_err(|_| FreenectError::InvalidBufferLength {
         expected: RGB_BYTES,
         actual: buf.len(),
     })
 }
 
 #[inline]
-fn rgb_bytes_as_pixels_mut(buf: &mut [u8]) -> Result<&mut [[u8; 3]; DEPTH_PIXELS], FreenectError> {
+fn rgb_bytes_mut(buf: &mut [u8]) -> Result<&mut [u8; DEPTH_PIXELS * 3], FreenectError> {
     const RGB_BYTES: usize = DEPTH_PIXELS * 3;
     let actual = buf.len();
-    let (chunks, rem) = buf.as_chunks_mut::<3>();
-    if !rem.is_empty() {
-        return Err(FreenectError::InvalidBufferLength {
-            expected: RGB_BYTES,
-            actual,
-        });
-    }
-    <&mut [[u8; 3]; DEPTH_PIXELS]>::try_from(chunks).map_err(|_| {
-        FreenectError::InvalidBufferLength {
-            expected: RGB_BYTES,
-            actual,
-        }
+    <&mut [u8; RGB_BYTES]>::try_from(buf).map_err(|_| FreenectError::InvalidBufferLength {
+        expected: RGB_BYTES,
+        actual,
     })
 }
 
@@ -658,40 +795,185 @@ const fn checked_reg_x(x: i32) -> Option<usize> {
     if ux < DEPTH_WIDTH { Some(ux) } else { None }
 }
 
+/// Gather horizontal RGB shifts for one `640`-pixel row into an L1-hot stack buffer using scalar
+/// GPR loads (`u64` 4-pixel loads in `20`-pixel chunks so LLVM stays in scalar GPRs without SSE2
+/// `pextrw` chains or AVX-512 gathers).
 #[inline(never)]
-fn populate_map_row_zero_pad(
+#[allow(clippy::cast_possible_truncation)]
+fn gather_depth_shifts_row_masked(
+    depth_row: &[u16; DEPTH_WIDTH],
+    map_depth_shift: &[i32; MAP_SHIFT_LUT_LEN],
+    shift_row: &mut [i32; DEPTH_WIDTH],
+) {
+    for (src, dst) in depth_row
+        .as_chunks::<20>()
+        .0
+        .iter()
+        .zip(shift_row.as_chunks_mut::<20>().0.iter_mut())
+    {
+        for g in 0..5 {
+            let b = g * 4;
+            let w = u64::from(src[b])
+                | (u64::from(src[b + 1]) << 16)
+                | (u64::from(src[b + 2]) << 32)
+                | (u64::from(src[b + 3]) << 48);
+            dst[b] = map_depth_shift[(w as usize) & MAP_SHIFT_LUT_MASK];
+            dst[b + 1] = map_depth_shift[((w >> 16) as usize) & MAP_SHIFT_LUT_MASK];
+            dst[b + 2] = map_depth_shift[((w >> 32) as usize) & MAP_SHIFT_LUT_MASK];
+            dst[b + 3] = map_depth_shift[((w >> 48) as usize) & MAP_SHIFT_LUT_MASK];
+        }
+    }
+}
+
+#[inline(never)]
+fn gather_depth_shifts_row_clamped(
+    depth_row: &[u16; DEPTH_WIDTH],
+    map_depth_shift: &[i32; MAP_SHIFT_LUT_LEN],
+    shift_row: &mut [i32; DEPTH_WIDTH],
+) {
+    for (&wz, dst) in depth_row.iter().zip(shift_row.iter_mut()) {
+        *dst = map_depth_shift[usize::from(wz).min(DEPTH_MM_TABLE_LEN)];
+    }
+}
+
+/// Vectorizable Pass 1 coordinate calculation: flat 1D loop over `640` pixels so LLVM emits
+/// contiguous `movdqu` 4-lane/8-lane SIMD (avoiding SLP strided `movd` gathers) with 16-lane
+/// dummy sink indices `DEPTH_PIXELS | (x & 15)`.
+#[inline(never)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::manual_range_contains,
+    clippy::needless_bitwise_bool
+)]
+fn compute_map_row_indices_compact(
+    rect_row: &[u32; DEPTH_WIDTH],
+    shift_row: &[i32; DEPTH_WIDTH],
+    map_row: &mut [u32; DEPTH_WIDTH],
+) {
+    const MAX_VALID_SUM: i32 = (DEPTH_WIDTH as i32) * REG_X_VAL_SCALE;
+    const CY_LIMIT_PACKED: i32 = (DEPTH_HEIGHT as i32) << COMPACT_CY_SHIFT;
+    for x in 0..DEPTH_WIDTH {
+        let packed_rect = rect_row[x];
+        let tab_x = (packed_rect & COMPACT_TAB_X_MASK).cast_signed();
+        let cy = packed_rect >> COMPACT_CY_SHIFT;
+        let sum = tab_x.wrapping_add(shift_row[x]);
+        let ux = sum.max(0).cast_unsigned() >> 8;
+        let in_x = (sum >= -255) & (sum < MAX_VALID_SUM);
+        let in_y = packed_rect.cast_signed() < CY_LIMIT_PACKED;
+        let cindex = ((cy << 9) + (cy << 7)).wrapping_add(ux);
+        let sink = (DEPTH_PIXELS as u32) | ((x as u32) & 15);
+        map_row[x] = if in_x & in_y { cindex } else { sink };
+    }
+}
+
+/// Branchless z-buffer minimum scatter split into stride-2 even/odd passes.
+///
+/// Adjacent depth columns frequently project to the same RGB pixel (~13% of columns under typical
+/// Kinect v1 horizontal scale), which triggers x86 memory-disambiguation pipeline clears (~15-20
+/// cycles each) in a stride-1 scatter loop. Splitting into even (`0, 2, 4, ...`) and odd
+/// (`1, 3, 5, ...`) passes separates consecutive writes by ~1.7+ RGB pixels while remaining
+/// mathematically identical (`min` is commutative and associative).
+#[inline(never)]
+fn scatter_z_min_row(
+    depth_row: &[u16; DEPTH_WIDTH],
+    map_row: &[u32; DEPTH_WIDTH],
+    scratch_z: &mut [u16; SCRATCH_Z_LEN],
+) {
+    for (m4, d4) in map_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(depth_row.as_chunks::<4>().0.iter())
+    {
+        let i0 = (m4[0] as usize) & SCRATCH_Z_MASK;
+        let c0 = scratch_z[i0];
+        scratch_z[i0] = std::hint::select_unpredictable(d4[0] < c0, d4[0], c0);
+
+        let i2 = (m4[2] as usize) & SCRATCH_Z_MASK;
+        let c2 = scratch_z[i2];
+        scratch_z[i2] = std::hint::select_unpredictable(d4[2] < c2, d4[2], c2);
+    }
+    for (m4, d4) in map_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(depth_row.as_chunks::<4>().0.iter())
+    {
+        let i1 = (m4[1] as usize) & SCRATCH_Z_MASK;
+        let c1 = scratch_z[i1];
+        scratch_z[i1] = std::hint::select_unpredictable(d4[1] < c1, d4[1], c1);
+
+        let i3 = (m4[3] as usize) & SCRATCH_Z_MASK;
+        let c3 = scratch_z[i3];
+        scratch_z[i3] = std::hint::select_unpredictable(d4[3] < c3, d4[3], c3);
+    }
+}
+
+/// Split Pass 1 for `start_lines == 0` using the compact `u32` rectification table:
+/// 1) L1-hot per-row range check + scalar GPR shift gather (avoiding AVX-512 gather penalties),
+/// 2) pure 32-bit integer SIMD coordinate projection & bounds check,
+/// 3) stride-2 even/odd branchless z-buffer minimum scatter.
+#[inline]
+fn populate_map_row_compact(
+    depth_row: &[u16; DEPTH_WIDTH],
+    rect_row: &[u32; DEPTH_WIDTH],
+    map_depth_shift: &[i32; MAP_SHIFT_LUT_LEN],
+    shift_row: &mut [i32; DEPTH_WIDTH],
+    scratch_z: &mut [u16; SCRATCH_Z_LEN],
+    map_row: &mut [u32; DEPTH_WIDTH],
+) {
+    let mut or_row = 0_u16;
+    for &wz in depth_row {
+        or_row |= wz;
+    }
+    if usize::from(or_row) < MAP_SHIFT_LUT_LEN {
+        gather_depth_shifts_row_masked(depth_row, map_depth_shift, shift_row);
+    } else {
+        gather_depth_shifts_row_clamped(depth_row, map_depth_shift, shift_row);
+    }
+    compute_map_row_indices_compact(rect_row, shift_row, map_row);
+    scatter_z_min_row(depth_row, map_row, scratch_z);
+}
+
+/// Branchless Pass 1 fallback for `start_lines == 0` when `RectifyLookup::Full` is active.
+#[inline(never)]
+#[allow(clippy::needless_bitwise_bool)]
+fn populate_map_row_zero_pad_full(
     depth_row: &[u16; DEPTH_WIDTH],
     rect_row: &[(i32, i32); DEPTH_WIDTH],
     depth_to_rgb_shift: &[i32; DEPTH_MM_TABLE_LEN],
-    scratch_z: &mut [u16; DEPTH_PIXELS],
+    scratch_z: &mut [u16; SCRATCH_Z_LEN],
     map_row: &mut [u32; DEPTH_WIDTH],
 ) {
-    for ((&wz, &(tab_x, row_off)), map_slot) in depth_row
+    for (x, ((&wz, &(tab_x, row_off)), map_slot)) in depth_row
         .iter()
         .zip(rect_row.iter())
         .zip(map_row.iter_mut())
+        .enumerate()
     {
-        if wz.wrapping_sub(1) >= DEPTH_MM_MAX_VALUE - 1 {
-            *map_slot = MAP_INVALID;
-            continue;
-        }
-        let shift = depth_to_rgb_shift[usize::from(wz)];
-        let Some(cx) = checked_reg_x(tab_x.wrapping_add(shift)) else {
-            *map_slot = MAP_INVALID;
-            continue;
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let cindex = row_off.wrapping_add(cx as i32).cast_unsigned() as usize;
-        if let Some(z_slot) = scratch_z.get_mut(cindex)
-            && wz <= *z_slot
-        {
-            *z_slot = wz;
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                *map_slot = cindex as u32;
-            }
+        let wz_ok = wz.wrapping_sub(1) < DEPTH_MM_MAX_VALUE - 1;
+        let wz_idx = usize::from(wz);
+        let shift = depth_to_rgb_shift[wz_idx.min(DEPTH_MM_TABLE_LEN - 1)];
+        let nx = tab_x.wrapping_add(shift) / REG_X_VAL_SCALE;
+        let ux = nx.cast_unsigned() as usize;
+        let cindex = row_off.wrapping_add(nx).cast_unsigned() as usize;
+        let in_bounds = wz_ok & (ux < DEPTH_WIDTH) & (cindex < DEPTH_PIXELS);
+        let z_idx = if in_bounds && cindex < DEPTH_PIXELS {
+            cindex
         } else {
-            *map_slot = MAP_INVALID;
+            DEPTH_PIXELS + (x & 7)
+        };
+        let cur_z = scratch_z[z_idx];
+        let closer = wz <= cur_z;
+        scratch_z[z_idx] = if closer { wz } else { cur_z };
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *map_slot = if in_bounds & closer {
+                cindex as u32
+            } else {
+                MAP_INVALID
+            };
         }
     }
 }
@@ -702,9 +984,10 @@ fn populate_map_row_padded(
     rect_row: &[[i32; 2]; DEPTH_WIDTH],
     depth_to_rgb_shift: &[i32; DEPTH_MM_TABLE_LEN],
     target_offset: usize,
-    scratch_z: &mut [u16; DEPTH_PIXELS],
+    scratch_z: &mut [u16; SCRATCH_Z_LEN],
     map_row: &mut [u32; DEPTH_WIDTH],
 ) {
+    let z_pixels = &mut scratch_z[..DEPTH_PIXELS];
     for ((&wz, &[tab_x, tab_y]), map_slot) in depth_row
         .iter()
         .zip(rect_row.iter())
@@ -732,7 +1015,7 @@ fn populate_map_row_padded(
             continue;
         }
         let cindex = cy * DEPTH_WIDTH + cx;
-        if let Some(z_slot) = scratch_z.get_mut(cindex)
+        if let Some(z_slot) = z_pixels.get_mut(cindex)
             && wz <= *z_slot
         {
             *z_slot = wz;
@@ -754,19 +1037,33 @@ fn emit_ready_rgb_rows(
     next_emit_y: &mut usize,
     scratch_map_rows: &[[u32; DEPTH_WIDTH]],
     depth_rows: &[[u16; DEPTH_WIDTH]],
-    scratch_z: &[u16; DEPTH_PIXELS],
-    rgb_in: &[[u8; 3]; DEPTH_PIXELS],
-    rgb_out_rows: &mut [[[u8; 3]; DEPTH_WIDTH]],
+    scratch_z: &[u16; SCRATCH_Z_LEN],
+    rgb_in: &[u8; DEPTH_PIXELS * 3],
+    last_rgb: u32,
+    rgb_out_rows: &mut [[u8; DEPTH_WIDTH * 3]],
 ) {
     while *next_emit_y <= y && usize::from(schedule.row_ready_at[*next_emit_y]) <= y {
-        let emit_slot = schedule.ring_slot(*next_emit_y);
-        emit_mapped_rgb_row(
-            &scratch_map_rows[emit_slot],
-            &depth_rows[*next_emit_y],
-            scratch_z,
-            rgb_in,
-            &mut rgb_out_rows[*next_emit_y],
-        );
+        let emit_y = *next_emit_y;
+        let emit_slot = schedule.ring_slot(emit_y);
+        if schedule.row_may_hit_last_rgb[emit_y] {
+            emit_mapped_rgb_row::<true>(
+                &scratch_map_rows[emit_slot],
+                &depth_rows[emit_y],
+                scratch_z,
+                rgb_in,
+                last_rgb,
+                &mut rgb_out_rows[emit_y],
+            );
+        } else {
+            emit_mapped_rgb_row::<false>(
+                &scratch_map_rows[emit_slot],
+                &depth_rows[emit_y],
+                scratch_z,
+                rgb_in,
+                last_rgb,
+                &mut rgb_out_rows[emit_y],
+            );
+        }
         *next_emit_y += 1;
     }
 }
@@ -775,56 +1072,193 @@ fn emit_ready_rgb_rows(
 fn clear_z_rows_for_depth_row(
     schedule: &MapRowSchedule,
     y: usize,
-    scratch_z: &mut [u16; DEPTH_PIXELS],
+    scratch_z: &mut [u16; SCRATCH_Z_LEN],
 ) {
     let c_start = usize::from(schedule.clear_offsets[y]);
     let c_end = usize::from(schedule.clear_offsets[y + 1]);
-    let z_rows = scratch_z.as_chunks_mut::<DEPTH_WIDTH>().0;
+    let z_rows = scratch_z[..DEPTH_PIXELS].as_chunks_mut::<DEPTH_WIDTH>().0;
     for &cy in &schedule.clear_rows[c_start..c_end] {
         z_rows[usize::from(cy)].fill(u16::MAX);
     }
 }
 
+#[inline]
+fn fetch_masked_rgb24_word<const MAY_HIT_LAST: bool>(
+    mapped: u32,
+    wz: u16,
+    scratch_z: &[u16; SCRATCH_Z_LEN],
+    rgb_in: &[u8; DEPTH_PIXELS * 3],
+    last_rgb: u32,
+) -> u32 {
+    let idx = (mapped as usize) & SCRATCH_Z_MASK;
+    let keep = wz.wrapping_sub(1) < scratch_z[idx];
+    let safe_px = idx.min(DEPTH_PIXELS - 2);
+    let off = safe_px * 3;
+    let raw = u32::from_le_bytes([
+        rgb_in[off],
+        rgb_in[off + 1],
+        rgb_in[off + 2],
+        rgb_in[off + 3],
+    ]);
+    let packed = if MAY_HIT_LAST && idx == DEPTH_PIXELS - 1 {
+        last_rgb
+    } else {
+        raw
+    };
+    std::hint::select_unpredictable(keep, packed, 0)
+}
+
 #[inline(never)]
-fn emit_mapped_rgb_row(
+fn emit_mapped_rgb_row<const MAY_HIT_LAST: bool>(
     map_row: &[u32; DEPTH_WIDTH],
     depth_row: &[u16; DEPTH_WIDTH],
-    scratch_z: &[u16; DEPTH_PIXELS],
-    rgb_in: &[[u8; 3]; DEPTH_PIXELS],
-    dst_row: &mut [[u8; 3]; DEPTH_WIDTH],
+    scratch_z: &[u16; SCRATCH_Z_LEN],
+    rgb_in: &[u8; DEPTH_PIXELS * 3],
+    last_rgb: u32,
+    dst_row: &mut [u8; DEPTH_WIDTH * 3],
 ) {
-    // Branchless emit avoids mispredictions on depth holes and z-buffer occlusions; index `0` is
-    // permanently L1-hot when `in_bounds == false`.
-    for ((&mapped, &wz), dst_px) in map_row.iter().zip(depth_row.iter()).zip(dst_row.iter_mut()) {
-        let cindex = mapped as usize;
-        let in_bounds = cindex < DEPTH_PIXELS;
-        let safe_idx = if in_bounds { cindex } else { 0 };
-        let keep = u8::from(in_bounds) & u8::from(wz <= scratch_z[safe_idx]);
-        let mask = 0_u8.wrapping_sub(keep);
-        let px = rgb_in[safe_idx];
-        *dst_px = [px[0] & mask, px[1] & mask, px[2] & mask];
+    // 4x unrolled branchless overlapping 4-byte RGB loads/stores across the first 636 pixels
+    // (159 chunks of 12 bytes, each chunk safely overlapping +1 byte into the next chunk since
+    // `159 * 12 + 1 = 1909 < 1920`), followed by 3 overlapping pixels + 1 exact 3-byte pixel.
+    let mut x = 0_usize;
+    while x < DEPTH_WIDTH - 4 {
+        let w0 = fetch_masked_rgb24_word::<MAY_HIT_LAST>(
+            map_row[x],
+            depth_row[x],
+            scratch_z,
+            rgb_in,
+            last_rgb,
+        );
+        let w1 = fetch_masked_rgb24_word::<MAY_HIT_LAST>(
+            map_row[x + 1],
+            depth_row[x + 1],
+            scratch_z,
+            rgb_in,
+            last_rgb,
+        );
+        let w2 = fetch_masked_rgb24_word::<MAY_HIT_LAST>(
+            map_row[x + 2],
+            depth_row[x + 2],
+            scratch_z,
+            rgb_in,
+            last_rgb,
+        );
+        let w3 = fetch_masked_rgb24_word::<MAY_HIT_LAST>(
+            map_row[x + 3],
+            depth_row[x + 3],
+            scratch_z,
+            rgb_in,
+            last_rgb,
+        );
+        let off = x * 3;
+        dst_row[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+        dst_row[off + 3..off + 7].copy_from_slice(&w1.to_le_bytes());
+        dst_row[off + 6..off + 10].copy_from_slice(&w2.to_le_bytes());
+        dst_row[off + 9..off + 13].copy_from_slice(&w3.to_le_bytes());
+        x += 4;
+    }
+    while x < DEPTH_WIDTH - 1 {
+        let word = fetch_masked_rgb24_word::<MAY_HIT_LAST>(
+            map_row[x],
+            depth_row[x],
+            scratch_z,
+            rgb_in,
+            last_rgb,
+        );
+        let dst_off = x * 3;
+        dst_row[dst_off..dst_off + 4].copy_from_slice(&word.to_le_bytes());
+        x += 1;
+    }
+
+    // Final pixel (`x = DEPTH_WIDTH - 1`): exact 3-byte write so we never touch past `dst_row`.
+    let last_x = DEPTH_WIDTH - 1;
+    let last_word = fetch_masked_rgb24_word::<MAY_HIT_LAST>(
+        map_row[last_x],
+        depth_row[last_x],
+        scratch_z,
+        rgb_in,
+        last_rgb,
+    );
+    let bytes = last_word.to_le_bytes();
+    let dst_off = last_x * 3;
+    dst_row[dst_off] = bytes[0];
+    dst_row[dst_off + 1] = bytes[1];
+    dst_row[dst_off + 2] = bytes[2];
+}
+
+/// Unpack one `640`-pixel row (`880` bytes) of 11-bit packed depth into an L1-hot stack row.
+///
+/// Decoupling row unpack from [`scatter_reg_row_compact`] keeps the unpacked row inside L1d
+/// (`1280` bytes) while preventing LLVM from SLP-vectorizing `raw_lut` gathers into slow AVX-512
+/// `vpgather*` instructions.
+#[inline(never)]
+fn unpack_packed_row_11bit(in_row: &[u8; DEPTH_WIDTH * 11 / 8], raw_row: &mut [u16; DEPTH_WIDTH]) {
+    for (in_chunk, out_chunk) in in_row
+        .as_chunks::<11>()
+        .0
+        .iter()
+        .zip(raw_row.as_chunks_mut::<8>().0.iter_mut())
+    {
+        *out_chunk = unpack_8_pixels(in_chunk);
     }
 }
 
-#[inline]
-fn scatter_reg_pixel(
-    tab_x: i32,
-    row_off: i32,
-    metric_depth: u16,
-    shift: i32,
+/// Branchless single-row scatter using the compact `u32` rectification table and an 8-lane
+/// L1-hot sink (`x & 7`) to avoid store-forwarding stalls on holes.
+#[inline(never)]
+#[allow(clippy::cast_possible_truncation, clippy::needless_bitwise_bool)]
+fn scatter_reg_row_compact(
+    raw_row: &[u16; DEPTH_WIDTH],
+    rect_row: &[u32; DEPTH_WIDTH],
+    raw_lut: &[u64; DEPTH_RAW_MAX_VALUE],
     output_mm: &mut [u16; DEPTH_PIXELS],
 ) {
-    if metric_depth == 0 {
-        return;
+    for (x, (&raw, &packed_rect)) in raw_row.iter().zip(rect_row.iter()).enumerate() {
+        let entry = raw_lut[usize::from(raw) & 0x7FF];
+        let metric_depth = entry as u16;
+        let shift = (entry.cast_signed() >> 32) as i32;
+        let tab_x = (packed_rect & COMPACT_TAB_X_MASK).cast_signed();
+        let cy = (packed_rect >> COMPACT_CY_SHIFT) as usize;
+        let nx = tab_x.wrapping_add(shift) / REG_X_VAL_SCALE;
+        let ux = nx.cast_unsigned() as usize;
+        let target_index = (cy * DEPTH_WIDTH).wrapping_add(ux);
+        let valid = (ux < DEPTH_WIDTH) & (target_index < DEPTH_PIXELS);
+        let safe_idx = if valid && target_index < DEPTH_PIXELS {
+            target_index
+        } else {
+            x & 7
+        };
+        let cur = output_mm[safe_idx];
+        let take = valid & (cur.wrapping_sub(1) >= metric_depth);
+        output_mm[safe_idx] = if take { metric_depth } else { cur };
     }
-    if let Some(nx) = checked_reg_x(tab_x.wrapping_add(shift)) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let target_index = row_off.wrapping_add(nx as i32).cast_unsigned() as usize;
-        if let Some(dst) = output_mm.get_mut(target_index)
-            && dst.wrapping_sub(1) >= metric_depth
-        {
-            *dst = metric_depth;
-        }
+}
+
+/// Branchless single-row scatter fallback using `(tab_x, row_off)` when `start_lines != 0`.
+#[inline(never)]
+#[allow(clippy::cast_possible_truncation, clippy::needless_bitwise_bool)]
+fn scatter_reg_row_full(
+    raw_row: &[u16; DEPTH_WIDTH],
+    rect_row: &[(i32, i32); DEPTH_WIDTH],
+    raw_lut: &[u64; DEPTH_RAW_MAX_VALUE],
+    output_mm: &mut [u16; DEPTH_PIXELS],
+) {
+    for (x, (&raw, &(tab_x, row_off))) in raw_row.iter().zip(rect_row.iter()).enumerate() {
+        let entry = raw_lut[usize::from(raw) & 0x7FF];
+        let metric_depth = entry as u16;
+        let shift = (entry.cast_signed() >> 32) as i32;
+        let nx = tab_x.wrapping_add(shift) / REG_X_VAL_SCALE;
+        let ux = nx.cast_unsigned() as usize;
+        let target_index = row_off.wrapping_add(nx).cast_unsigned() as usize;
+        let valid = (metric_depth != 0) & (ux < DEPTH_WIDTH) & (target_index < DEPTH_PIXELS);
+        let safe_idx = if valid && target_index < DEPTH_PIXELS {
+            target_index
+        } else {
+            x & 7
+        };
+        let cur = output_mm[safe_idx];
+        let take = valid & (cur.wrapping_sub(1) >= metric_depth);
+        output_mm[safe_idx] = if take { metric_depth } else { cur };
     }
 }
 
@@ -1393,6 +1827,90 @@ mod tests {
         }
 
         assert!(saw_zero_pad && saw_padded);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn map_rgb_handles_last_rgb_pixel_and_high_depth_sentinels_exact() -> Result<(), FreenectError>
+    {
+        // `RegInfo::default()` maps `(x, y)` to `(x + 1 + shift/256, y + 1)`, so row `478` hits
+        // `cy = 479` (`row_may_hit_last_rgb[478] == true`) and can land on `DEPTH_PIXELS - 1`.
+        let mut reg = Registration::new(
+            RegInfo::default(),
+            RegPadInfo::default(),
+            sample_zero_plane(),
+            272.0,
+        );
+        assert!(reg.map_schedule.row_may_hit_last_rgb[DEPTH_HEIGHT - 2]);
+        assert!(!reg.map_schedule.row_may_hit_last_rgb[0]);
+
+        let shift_tbl = reg.depth_to_rgb_shift_table().to_vec();
+        // Find a valid depth `wz` with `shift / 256 >= 0` so some `x` on row `478` lands on `cx = 639`.
+        let mut chosen_wz = 2000_u16;
+        let mut chosen_x = None;
+        for wz in 500..4000_u16 {
+            let sh = shift_tbl[usize::from(wz)];
+            for x in 0..DEPTH_WIDTH {
+                let tab_x = reg.registration_table()[(DEPTH_HEIGHT - 2) * DEPTH_WIDTH + x][0];
+                if tab_x.wrapping_add(sh) / REG_X_VAL_SCALE
+                    == i32::try_from(DEPTH_WIDTH - 1).unwrap_or(639)
+                {
+                    chosen_wz = wz;
+                    chosen_x = Some(x);
+                    break;
+                }
+            }
+            if chosen_x.is_some() {
+                break;
+            }
+        }
+        let target_x = chosen_x.unwrap_or(DEPTH_WIDTH - 2);
+
+        let mut depth_mm = vec![DEPTH_MM_NO_VALUE; DEPTH_PIXELS];
+        // Exercise `>= 16_384` depth sentinel (`gather_depth_shifts_row_clamped` fallback path).
+        depth_mm[0] = 25_000;
+        depth_mm[DEPTH_WIDTH - 1] = 65_535;
+        // Exercise `cx = 639, cy = 479` (`DEPTH_PIXELS - 1`, exact 3-byte `last_rgb` path).
+        depth_mm[(DEPTH_HEIGHT - 2) * DEPTH_WIDTH + target_x] = chosen_wz;
+        // Exercise final column `x = 639` on row 100 (exact 3-byte tail write).
+        depth_mm[100 * DEPTH_WIDTH + (DEPTH_WIDTH - 1)] = 1500;
+
+        let mut rgb_raw = vec![0_u8; DEPTH_PIXELS * 3];
+        for (i, b) in rgb_raw.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) + 7) & 0xFF) as u8;
+        }
+        let last_off = (DEPTH_PIXELS - 1) * 3;
+        rgb_raw[last_off..last_off + 3].copy_from_slice(&[0xDE, 0xAD, 0xBE]);
+
+        let mut out = vec![0xCC_u8; DEPTH_PIXELS * 3];
+        reg.map_rgb_to_depth(&depth_mm, &rgb_raw, &mut out)?;
+
+        // Out-of-range depths (`25_000`, `65_535`) must output black `[0, 0, 0]`.
+        assert_eq!(&out[0..3], &[0, 0, 0]);
+        let row0_last = (DEPTH_WIDTH - 1) * 3;
+        assert_eq!(&out[row0_last..row0_last + 3], &[0, 0, 0]);
+
+        // Pixel landing on `DEPTH_PIXELS - 1` must receive exact `[0xDE, 0xAD, 0xBE]`.
+        let hit_off = ((DEPTH_HEIGHT - 2) * DEPTH_WIDTH + target_x) * 3;
+        assert_eq!(&out[hit_off..hit_off + 3], &[0xDE, 0xAD, 0xBE]);
+
+        // Final column pixel on row 100 must receive exact RGB or `[0, 0, 0]` matching the table.
+        let r100_idx = 100 * DEPTH_WIDTH + (DEPTH_WIDTH - 1);
+        let [tx, ty] = reg.registration_table()[r100_idx];
+        let cx = tx.wrapping_add(shift_tbl[1500]) / REG_X_VAL_SCALE;
+        let expected_r100 = if (0..640).contains(&cx) && (0..480).contains(&ty) {
+            let ci =
+                usize::try_from(ty).unwrap_or(0) * DEPTH_WIDTH + usize::try_from(cx).unwrap_or(0);
+            rgb_raw[ci * 3..ci * 3 + 3].to_vec()
+        } else {
+            vec![0, 0, 0]
+        };
+        assert_eq!(
+            &out[r100_idx * 3..r100_idx * 3 + 3],
+            expected_r100.as_slice()
+        );
+
         Ok(())
     }
 }

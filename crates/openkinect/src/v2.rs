@@ -5,16 +5,19 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+#[cfg(feature = "wgpu")]
+use freenect2::WgpuDepthOutputMode;
 use freenect2::{
     COLOR_FRAME_BYTES, DEPTH_PIXELS, DepthProcessorBackend, DepthProcessorConfig, Freenect2Context,
-    Freenect2Device, Freenect2Error, REGISTERED_FRAME_BYTES, Registration, UsbBackend,
+    Freenect2Device, Freenect2Error, REGISTERED_FRAME_BYTES, Registration, RgbOutputFormat,
+    UsbBackend,
 };
 
 use crate::error::OpenKinectError;
 use crate::source::{ColorCallback, DepthCallback, DepthSource, DiscoveredDevice};
 use crate::types::{
-    ColorFrame, ColorPixels, DepthComputeMode, DepthFrame, DepthIntrinsics, DepthPixels,
-    DepthSourceOptions, FrameDimensions, FrameTimestamp, IrPixels, ResolvedUsbDriver,
+    ColorFormat, ColorFrame, ColorPixels, DepthComputeMode, DepthFrame, DepthIntrinsics,
+    DepthPixels, DepthSourceOptions, FrameDimensions, FrameTimestamp, IrPixels, ResolvedUsbDriver,
     SensorGeneration, SensorMetadata, UsbDriverBackend, host_monotonic_ns,
 };
 
@@ -24,6 +27,15 @@ const MAX_POLL_WAIT: Duration = Duration::from_millis(50);
 
 /// Default wait duration when [`V2KinectSource::poll_events`] is called with `timeout: None`.
 const DEFAULT_POLL_WAIT: Duration = Duration::from_millis(10);
+
+#[inline]
+fn poll_wait_duration(timeout: Option<Duration>, streaming: bool) -> Duration {
+    match timeout {
+        Some(dur) if dur > Duration::ZERO => dur.min(MAX_POLL_WAIT),
+        None if streaming => DEFAULT_POLL_WAIT,
+        Some(_) | None => Duration::ZERO,
+    }
+}
 
 #[cfg(feature = "rusb")]
 static SHARED_RUSB_CTX: OnceLock<Mutex<Weak<Freenect2Context>>> = OnceLock::new();
@@ -121,93 +133,65 @@ pub(crate) fn discover_v2_devices(
         .collect())
 }
 
-/// Triple-buffered latest `1920x1080` `BGRX32` color frame slot shared non-blockingly between the
-/// RGB worker thread and the depth registration worker thread.
+#[inline]
+const fn map_v2_color_format(format: ColorFormat) -> RgbOutputFormat {
+    match format {
+        ColorFormat::Bgrx32 => RgbOutputFormat::Bgrx,
+        ColorFormat::Rgba8 => RgbOutputFormat::Rgba,
+    }
+}
+
+#[inline]
+const fn color_pixels_from_v2(format: RgbOutputFormat, bytes: &[u8]) -> ColorPixels<'_> {
+    match format {
+        RgbOutputFormat::Bgrx => ColorPixels::Bgrx32(bytes),
+        RgbOutputFormat::Rgba => ColorPixels::Rgba8(bytes),
+    }
+}
+
+/// Zero-copy latest `1920x1080` 4-byte-per-pixel (`BGRX32` or `RGBA8`) color frame slot shared
+/// non-blockingly between the RGB worker thread (`set_color_swap_callback`) and the depth
+/// registration worker thread.
 ///
-/// The RGB worker copies incoming `8.29 MiB` frames into its dedicated `staging` buffer with no
-/// mutex held, then acquires the mutex only for a ~15 ns pointer swap into `published`.
+/// Both sides exchange pre-allocated `Vec<u8>` buffers via `O(1)` pointer swaps under a single
+/// ~15 ns mutex critical section, eliminating the `8.29 MiB/frame` color `memcpy` and staging copy.
 struct LatestColorSlot {
-    published: Box<[u8]>,
-    staging: Option<Box<[u8]>>,
+    published: Vec<u8>,
+    format: RgbOutputFormat,
     generation: u64,
 }
 
 impl LatestColorSlot {
-    fn new_empty() -> Self {
+    const fn new_empty() -> Self {
         Self {
-            published: Box::new([]),
-            staging: None,
+            published: Vec::new(),
+            format: RgbOutputFormat::Bgrx,
             generation: 0,
         }
     }
 
     fn ensure_allocated(&mut self) {
         if self.published.len() != COLOR_FRAME_BYTES {
-            self.published = vec![0_u8; COLOR_FRAME_BYTES].into_boxed_slice();
-        }
-        let needs_staging = self
-            .staging
-            .as_ref()
-            .is_none_or(|buf| buf.len() != COLOR_FRAME_BYTES);
-        if needs_staging {
-            self.staging = Some(vec![0_u8; COLOR_FRAME_BYTES].into_boxed_slice());
+            self.published = vec![0_u8; COLOR_FRAME_BYTES];
         }
         self.generation = 0;
     }
 
     #[cfg(test)]
-    fn update_from_bgrx(&mut self, bgrx: &[u8]) {
-        if bgrx.len() == self.published.len() {
-            self.published.copy_from_slice(bgrx);
+    fn update_from_color(&mut self, pixels: &[u8], format: RgbOutputFormat) {
+        if pixels.len() == self.published.len() {
+            self.published.copy_from_slice(pixels);
+            self.format = format;
             self.generation = self.generation.wrapping_add(1).max(1);
         }
     }
 
-    fn update_from_bgrx_unlocked(slot_mutex: &Mutex<Self>, bgrx: &[u8]) {
-        let Some(buf) = ({
-            let mut guard = slot_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.published.len() == bgrx.len() {
-                guard.staging.take()
-            } else {
-                None
-            }
-        }) else {
-            return;
-        };
-
-        let mut return_guard = StagingColorGuard {
-            slot_mutex,
-            buf: Some(buf),
-        };
-        if let Some(staging) = return_guard.buf.as_mut()
-            && staging.len() == bgrx.len()
-        {
-            staging.copy_from_slice(bgrx);
-            if let Some(mut filled) = return_guard.buf.take() {
-                let mut guard = slot_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.published.len() == filled.len() {
-                    std::mem::swap(&mut guard.published, &mut filled);
-                    guard.generation = guard.generation.wrapping_add(1).max(1);
-                }
-                guard.staging = Some(filled);
-            }
-        }
-    }
-}
-
-struct StagingColorGuard<'a> {
-    slot_mutex: &'a Mutex<LatestColorSlot>,
-    buf: Option<Box<[u8]>>,
-}
-
-impl Drop for StagingColorGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(buf) = self.buf.take() {
-            let mut guard = self
-                .slot_mutex
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.staging = Some(buf);
+    fn swap_from_color(slot_mutex: &Mutex<Self>, pixels: &mut Vec<u8>, format: RgbOutputFormat) {
+        let mut guard = slot_mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.published.len() == pixels.len() {
+            std::mem::swap(&mut guard.published, pixels);
+            guard.format = format;
+            guard.generation = guard.generation.wrapping_add(1).max(1);
         }
     }
 }
@@ -242,17 +226,20 @@ impl V2RegistrationMode {
 struct V2RegSlot {
     stop: bool,
     has_frame: bool,
+    has_gpu_cdm: bool,
     timestamp: FrameTimestamp,
-    depth: Box<[f32]>,
-    ir: Box<[f32]>,
-    producer: Option<V2RegWorkBufs>,
+    depth: Vec<f32>,
+    ir: Vec<f32>,
+    cdm: Vec<i32>,
 }
 
-/// Triple-buffered latest-frame handoff mailbox between `freenect2-depth` and `openkinect-v2-reg`.
+/// Zero-copy latest-frame handoff mailbox between `freenect2-depth` (`set_depth_swap_callback`)
+/// and `openkinect-v2-reg`.
 ///
-/// Copies depth (+ optional IR) into a pre-allocated producer buffer outside any lock, then swaps
-/// pointers under the mutex so minor consumer jitter never halves 30 FPS to 15 FPS and heavy load
-/// always delivers the freshest depth frame without stalling the USB/ToF worker.
+/// Exchanges pre-allocated `Vec` buffers via `O(1)` pointer swaps under a single mutex critical
+/// section (eliminating the `1.74 MiB/frame` depth+IR `memcpy` and optional `868 KiB` `cdm` copy)
+/// so minor consumer jitter never halves 30 FPS to 15 FPS and heavy load always delivers the
+/// freshest depth frame without stalling the USB/ToF worker.
 struct V2RegHandoff {
     accepting: AtomicBool,
     slot: Mutex<V2RegSlot>,
@@ -266,14 +253,15 @@ impl V2RegHandoff {
             slot: Mutex::new(V2RegSlot {
                 stop: false,
                 has_frame: false,
+                has_gpu_cdm: false,
                 timestamp: FrameTimestamp {
                     device_ticks: 0,
                     monotonic_ns: None,
                     sequence: None,
                 },
-                depth: Box::new([]),
-                ir: Box::new([]),
-                producer: None,
+                depth: Vec::new(),
+                ir: Vec::new(),
+                cdm: Vec::new(),
             }),
             cv: Condvar::new(),
         }
@@ -283,79 +271,59 @@ impl V2RegHandoff {
         self.accepting.store(accepting, Ordering::Release);
     }
 
-    fn ensure_allocated(&self, enable_ir: bool) {
+    fn ensure_allocated(&self, enable_ir: bool, enable_cdm: bool) {
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         guard.stop = false;
         guard.has_frame = false;
+        guard.has_gpu_cdm = false;
         if guard.depth.len() != DEPTH_PIXELS {
-            guard.depth = vec![0.0_f32; DEPTH_PIXELS].into_boxed_slice();
+            guard.depth = vec![0.0_f32; DEPTH_PIXELS];
         }
         let ir_len = if enable_ir { DEPTH_PIXELS } else { 0 };
         if guard.ir.len() != ir_len {
-            guard.ir = vec![0.0_f32; ir_len].into_boxed_slice();
+            guard.ir = vec![0.0_f32; ir_len];
         }
-        let prod = guard.producer.get_or_insert_with(|| V2RegWorkBufs {
-            depth: Box::new([]),
-            ir: Box::new([]),
-        });
-        prod.ensure_allocated(enable_ir);
+        let cdm_len = if enable_cdm { DEPTH_PIXELS } else { 0 };
+        if guard.cdm.len() != cdm_len {
+            guard.cdm = vec![-1_i32; cdm_len];
+        }
     }
 
-    fn submit(&self, timestamp: FrameTimestamp, depth: &[f32], ir: &[f32], enable_ir: bool) {
+    fn submit_swap(
+        &self,
+        timestamp: FrameTimestamp,
+        depth: &mut Vec<f32>,
+        ir: &mut Vec<f32>,
+        cdm: Option<&mut Vec<i32>>,
+        enable_ir: bool,
+    ) {
         if !self.accepting.load(Ordering::Acquire) {
             return;
         }
-        let Some(prod) = ({
+        let notify = {
             let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.stop
                 || guard.depth.len() != depth.len()
                 || (enable_ir && guard.ir.len() != ir.len())
             {
-                None
-            } else {
-                guard.producer.take()
+                return;
             }
-        }) else {
-            return;
-        };
-
-        let mut return_guard = RegProducerGuard {
-            handoff: self,
-            prod: Some(prod),
-        };
-        let Some(bufs) = return_guard.prod.as_mut() else {
-            return;
-        };
-        if bufs.depth.len() != depth.len() || (enable_ir && bufs.ir.len() != ir.len()) {
-            return;
-        }
-        bufs.depth.copy_from_slice(depth);
-        if enable_ir {
-            bufs.ir.copy_from_slice(ir);
-        }
-
-        let Some(mut filled) = return_guard.prod.take() else {
-            return;
-        };
-        let notify = {
-            let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let should_publish = !guard.stop
-                && guard.depth.len() == filled.depth.len()
-                && (!enable_ir || guard.ir.len() == filled.ir.len());
-            let notify = if should_publish {
-                std::mem::swap(&mut guard.depth, &mut filled.depth);
-                if enable_ir {
-                    std::mem::swap(&mut guard.ir, &mut filled.ir);
-                }
-                guard.timestamp = timestamp;
-                let was_empty = !guard.has_frame;
-                guard.has_frame = true;
-                was_empty
+            std::mem::swap(&mut guard.depth, depth);
+            if enable_ir {
+                std::mem::swap(&mut guard.ir, ir);
+            }
+            if let Some(cdm_vec) = cdm
+                && guard.cdm.len() == cdm_vec.len()
+            {
+                std::mem::swap(&mut guard.cdm, cdm_vec);
+                guard.has_gpu_cdm = true;
             } else {
-                false
-            };
-            guard.producer = Some(filled);
-            notify
+                guard.has_gpu_cdm = false;
+            }
+            guard.timestamp = timestamp;
+            let was_empty = !guard.has_frame;
+            guard.has_frame = true;
+            was_empty
         };
         if notify {
             self.cv.notify_one();
@@ -368,16 +336,16 @@ impl V2RegHandoff {
             let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
             guard.stop = true;
             guard.has_frame = false;
+            guard.has_gpu_cdm = false;
         }
         self.cv.notify_all();
     }
 
     fn take_into(
         &self,
-        work_depth: &mut Box<[f32]>,
-        work_ir: &mut Box<[f32]>,
+        work: &mut V2RegWorkBufs,
         enable_ir: bool,
-    ) -> Option<FrameTimestamp> {
+    ) -> Option<(FrameTimestamp, bool)> {
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         while !guard.has_frame && !guard.stop {
             guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
@@ -385,46 +353,48 @@ impl V2RegHandoff {
         if guard.stop {
             return None;
         }
-        std::mem::swap(&mut guard.depth, work_depth);
-        if enable_ir && work_ir.len() == guard.ir.len() {
-            std::mem::swap(&mut guard.ir, work_ir);
+        std::mem::swap(&mut guard.depth, &mut work.depth);
+        if enable_ir && work.ir.len() == guard.ir.len() {
+            std::mem::swap(&mut guard.ir, &mut work.ir);
         }
+        let has_gpu_cdm = if guard.has_gpu_cdm && work.cdm.len() == guard.cdm.len() {
+            std::mem::swap(&mut guard.cdm, &mut work.cdm);
+            true
+        } else {
+            false
+        };
         guard.has_frame = false;
-        Some(guard.timestamp)
-    }
-}
-
-struct RegProducerGuard<'a> {
-    handoff: &'a V2RegHandoff,
-    prod: Option<V2RegWorkBufs>,
-}
-
-impl Drop for RegProducerGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(prod) = self.prod.take() {
-            let mut guard = self
-                .handoff
-                .slot
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.producer = Some(prod);
-        }
+        guard.has_gpu_cdm = false;
+        Some((guard.timestamp, has_gpu_cdm))
     }
 }
 
 struct V2RegWorkBufs {
-    depth: Box<[f32]>,
-    ir: Box<[f32]>,
+    depth: Vec<f32>,
+    ir: Vec<f32>,
+    cdm: Vec<i32>,
 }
 
 impl V2RegWorkBufs {
-    fn ensure_allocated(&mut self, enable_ir: bool) {
+    const fn new_empty() -> Self {
+        Self {
+            depth: Vec::new(),
+            ir: Vec::new(),
+            cdm: Vec::new(),
+        }
+    }
+
+    fn ensure_allocated(&mut self, enable_ir: bool, enable_cdm: bool) {
         if self.depth.len() != DEPTH_PIXELS {
-            self.depth = vec![0.0_f32; DEPTH_PIXELS].into_boxed_slice();
+            self.depth = vec![0.0_f32; DEPTH_PIXELS];
         }
         let ir_len = if enable_ir { DEPTH_PIXELS } else { 0 };
         if self.ir.len() != ir_len {
-            self.ir = vec![0.0_f32; ir_len].into_boxed_slice();
+            self.ir = vec![0.0_f32; ir_len];
+        }
+        let cdm_len = if enable_cdm { DEPTH_PIXELS } else { 0 };
+        if self.cdm.len() != cdm_len {
+            self.cdm = vec![-1_i32; cdm_len];
         }
     }
 }
@@ -439,15 +409,28 @@ fn run_v2_reg_worker(
     user_registered_color_cb: &Mutex<Option<ColorCallback>>,
     dims: FrameDimensions,
     enable_ir: bool,
-    register_color: bool,
+    register_color_active: &AtomicBool,
+    gpu_fused_reg: bool,
     work: &mut V2RegWorkBufs,
 ) {
-    while let Some(timestamp) = handoff.take_into(&mut work.depth, &mut work.ir, enable_ir) {
+    while let Some((timestamp, has_gpu_cdm)) = handoff.take_into(work, enable_ir) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Some(has_registered_color) =
-                pipeline.process_depth(&work.depth, register_color, latest_color)
-            else {
-                return;
+            let want_color = register_color_active.load(Ordering::Acquire);
+            let (depth_slice, has_registered_color) = if gpu_fused_reg {
+                // Fused WGPU already produced undistorted `work.depth` (+ optional occluded
+                // `work.cdm`); only gather registered BGRX when a color callback is active.
+                let has_color = if want_color && has_gpu_cdm {
+                    pipeline.gather_gpu_registered_color(&work.cdm, latest_color)
+                } else {
+                    false
+                };
+                (work.depth.as_slice(), has_color)
+            } else {
+                let Some(has_color) = pipeline.process_depth(&work.depth, want_color, latest_color)
+                else {
+                    return;
+                };
+                (pipeline.undistorted.as_ref(), has_color)
             };
             if let Some(cb) = user_depth_cb
                 .lock()
@@ -456,7 +439,7 @@ fn run_v2_reg_worker(
             {
                 cb(DepthFrame {
                     dimensions: dims,
-                    pixels: DepthPixels::MillimetersF32(&pipeline.undistorted),
+                    pixels: DepthPixels::MillimetersF32(depth_slice),
                     ir: enable_ir.then_some(IrPixels::F32(&work.ir)),
                     timestamp,
                 });
@@ -464,7 +447,10 @@ fn run_v2_reg_worker(
             if has_registered_color {
                 let reg_frame = ColorFrame {
                     dimensions: dims,
-                    pixels: ColorPixels::Bgrx32(&pipeline.registered_bgrx),
+                    pixels: color_pixels_from_v2(
+                        pipeline.local_color_format,
+                        &pipeline.registered_color,
+                    ),
                     timestamp,
                 };
                 if let Some(cb) = user_color_cb
@@ -494,14 +480,15 @@ struct WiredCallbacks {
 
 /// Pre-allocated Kinect v2 undistortion and decoupled depth-to-color registration state.
 ///
-/// All buffers (`undistorted`, `registered_bgrx`, `local_color_buf`) and `Registration` lookup
+/// All buffers (`undistorted`, `registered_color`, `local_color_buf`) and `Registration` lookup
 /// tables are allocated once during [`V2KinectSource::start`] and reused across every frame and
 /// across `start() -> stop() -> start()` restarts with zero per-frame heap allocations.
 struct V2RegistrationPipeline {
     registration: Option<Registration>,
     undistorted: Box<[f32]>,
-    registered_bgrx: Box<[u8]>,
-    local_color_buf: Box<[u8]>,
+    registered_color: Box<[u8]>,
+    local_color_buf: Vec<u8>,
+    local_color_format: RgbOutputFormat,
     local_color_gen: u64,
 }
 
@@ -510,22 +497,23 @@ impl V2RegistrationPipeline {
         Self {
             registration: None,
             undistorted: Box::new([]),
-            registered_bgrx: Box::new([]),
-            local_color_buf: Box::new([]),
+            registered_color: Box::new([]),
+            local_color_buf: Vec::new(),
+            local_color_format: RgbOutputFormat::Bgrx,
             local_color_gen: 0,
         }
     }
 
-    fn ensure_allocated(&mut self, register_color: bool) {
-        if self.undistorted.len() != DEPTH_PIXELS {
+    fn ensure_allocated(&mut self, register_color: bool, gpu_fused_reg: bool) {
+        if !gpu_fused_reg && self.undistorted.len() != DEPTH_PIXELS {
             self.undistorted = vec![0.0_f32; DEPTH_PIXELS].into_boxed_slice();
         }
         if register_color {
-            if self.registered_bgrx.len() != REGISTERED_FRAME_BYTES {
-                self.registered_bgrx = vec![0_u8; REGISTERED_FRAME_BYTES].into_boxed_slice();
+            if self.registered_color.len() != REGISTERED_FRAME_BYTES {
+                self.registered_color = vec![0_u8; REGISTERED_FRAME_BYTES].into_boxed_slice();
             }
             if self.local_color_buf.len() != COLOR_FRAME_BYTES {
-                self.local_color_buf = vec![0_u8; COLOR_FRAME_BYTES].into_boxed_slice();
+                self.local_color_buf = vec![0_u8; COLOR_FRAME_BYTES];
             }
         }
         self.local_color_gen = 0;
@@ -540,12 +528,45 @@ impl V2RegistrationPipeline {
         self.registration = Some(registration);
     }
 
+    fn refresh_local_color(&mut self, latest_color: &Mutex<LatestColorSlot>) -> bool {
+        // Non-blocking latest-color handoff so 15 FPS dim-room RGB never stalls 30 FPS depth.
+        if let Ok(mut slot) = latest_color.try_lock()
+            && slot.generation > 0
+            && slot.generation != self.local_color_gen
+            && slot.published.len() == self.local_color_buf.len()
+        {
+            std::mem::swap(&mut slot.published, &mut self.local_color_buf);
+            self.local_color_format = slot.format;
+            self.local_color_gen = slot.generation;
+        }
+        self.local_color_gen > 0
+    }
+
+    /// Gather `512x424` registered 4-byte-per-pixel color (`BGRX32` or `RGBA8`) from an
+    /// occlusion-filtered GPU `color_depth_map` without uploading the `8.29 MiB` RGB frame to the
+    /// GPU.
+    fn gather_gpu_registered_color(
+        &mut self,
+        color_depth_map: &[i32],
+        latest_color: &Mutex<LatestColorSlot>,
+    ) -> bool {
+        if !self.refresh_local_color(latest_color) {
+            return false;
+        }
+        Registration::gather_registered_rgb_from_cdm(
+            color_depth_map,
+            &self.local_color_buf,
+            &mut self.registered_color,
+        )
+        .is_ok()
+    }
+
     /// Process a raw `512x424` depth frame into pre-allocated buffers.
     ///
     /// Returns:
     /// - `None` if calibration/registration has not been installed yet or input length mismatches.
     /// - `Some(true)` when `Registration::apply` ran and populated both `self.undistorted` and
-    ///   `self.registered_bgrx`.
+    ///   `self.registered_color`.
     /// - `Some(false)` when only `Registration::undistort_depth` ran (`register_color == false`
     ///   or before the first color frame has arrived).
     fn process_depth(
@@ -554,34 +575,24 @@ impl V2RegistrationPipeline {
         register_color: bool,
         latest_color: &Mutex<LatestColorSlot>,
     ) -> Option<bool> {
-        let reg = self.registration.as_mut()?;
+        self.registration.as_ref()?;
 
-        if register_color {
-            // Non-blocking latest-color handoff so 15 FPS dim-room RGB never stalls 30 FPS depth.
-            if let Ok(mut slot) = latest_color.try_lock()
-                && slot.generation > 0
-                && slot.generation != self.local_color_gen
-                && slot.published.len() == self.local_color_buf.len()
-            {
-                std::mem::swap(&mut slot.published, &mut self.local_color_buf);
-                self.local_color_gen = slot.generation;
-            }
-
-            if self.local_color_gen > 0 {
-                reg.apply(
-                    &self.local_color_buf,
-                    raw_depth,
-                    &mut self.undistorted,
-                    &mut self.registered_bgrx,
-                    true,
-                    None,
-                    None,
-                )
-                .ok()?;
-                return Some(true);
-            }
+        if register_color && self.refresh_local_color(latest_color) {
+            let reg = self.registration.as_mut()?;
+            reg.apply(
+                &self.local_color_buf,
+                raw_depth,
+                &mut self.undistorted,
+                &mut self.registered_color,
+                true,
+                None,
+                None,
+            )
+            .ok()?;
+            return Some(true);
         }
 
+        let reg = self.registration.as_mut()?;
         reg.undistort_depth(raw_depth, &mut self.undistorted).ok()?;
         Some(false)
     }
@@ -639,6 +650,7 @@ pub struct V2KinectSource {
     user_color_cb: Arc<Mutex<Option<ColorCallback>>>,
     user_registered_color_cb: Arc<Mutex<Option<ColorCallback>>>,
     latest_color: Arc<Mutex<LatestColorSlot>>,
+    register_color_active: Arc<AtomicBool>,
     reg_pipeline: Option<V2RegistrationPipeline>,
     reg_handoff: Arc<V2RegHandoff>,
     reg_work: Option<V2RegWorkBufs>,
@@ -700,8 +712,15 @@ impl V2KinectSource {
             enable_edge_aware_filter: options.enable_edge_aware_filter,
         };
         dev.set_depth_configuration(cfg);
+        dev.set_depth_ir_enabled(options.enable_ir);
+        dev.set_rgb_output_format(map_v2_color_format(options.v2_color_format));
 
         let registration_mode = V2RegistrationMode::from_options(options);
+        #[cfg(feature = "wgpu")]
+        if matches!(active_depth_compute, DepthComputeMode::Wgpu) && registration_mode.is_enabled()
+        {
+            dev.set_wgpu_depth_output_mode(WgpuDepthOutputMode::Undistort)?;
+        }
         let depth_dimensions = SensorGeneration::V2.default_depth_dimensions();
         let color_dimensions = if !options.enable_color {
             None
@@ -744,6 +763,7 @@ impl V2KinectSource {
             user_color_cb: Arc::new(Mutex::new(None)),
             user_registered_color_cb: Arc::new(Mutex::new(None)),
             latest_color: Arc::new(Mutex::new(LatestColorSlot::new_empty())),
+            register_color_active: Arc::new(AtomicBool::new(false)),
             reg_pipeline: Some(V2RegistrationPipeline::new_empty()),
             reg_handoff: Arc::new(V2RegHandoff::new()),
             reg_work: None,
@@ -800,15 +820,57 @@ impl V2KinectSource {
         self.sync_callback_wiring();
     }
 
+    const fn uses_gpu_fused_reg(&self) -> bool {
+        cfg!(feature = "wgpu")
+            && matches!(self.active_depth_compute, DepthComputeMode::Wgpu)
+            && self.registration_mode.is_enabled()
+    }
+
+    const fn uses_reg_worker(&self) -> bool {
+        match self.registration_mode {
+            V2RegistrationMode::Disabled => false,
+            V2RegistrationMode::UndistortOnly => !self.uses_gpu_fused_reg(),
+            V2RegistrationMode::RegisterColorToDepth => true,
+        }
+    }
+
+    const fn wants_registered_color(&self) -> bool {
+        self.enable_color
+            && self.registration_mode.registers_color()
+            && (self.registered.color || self.registered.registered_color)
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn sync_wgpu_output_mode(&mut self) -> Result<(), OpenKinectError> {
+        if !self.uses_gpu_fused_reg() {
+            return Ok(());
+        }
+        let mode = if self.wants_registered_color() {
+            WgpuDepthOutputMode::UndistortAndColorDepthMap
+        } else {
+            WgpuDepthOutputMode::Undistort
+        };
+        self.dev.set_wgpu_depth_output_mode(mode)?;
+        Ok(())
+    }
+
     fn sync_callback_wiring(&mut self) {
         let reg_color = self.registration_mode.registers_color();
         let needs_depth = self.registered.any_for_registration(reg_color);
+        let wants_reg_color = self.wants_registered_color();
         let needs_color = self.enable_color
             && if reg_color {
-                needs_depth
+                wants_reg_color
             } else {
                 self.registered.color
             };
+
+        self.register_color_active
+            .store(wants_reg_color, Ordering::Release);
+        #[cfg(feature = "wgpu")]
+        if self.uses_gpu_fused_reg() {
+            let _ = self.sync_wgpu_output_mode();
+        }
 
         if needs_depth {
             self.wire_depth_callback();
@@ -824,24 +886,25 @@ impl V2KinectSource {
             self.wired.color = false;
         }
 
-        if self.registration_mode.is_enabled() {
+        if self.uses_reg_worker() {
             self.reg_handoff
                 .set_accepting(self.streaming && needs_depth);
         }
     }
 
     fn spawn_reg_worker(&mut self) -> Result<(), OpenKinectError> {
-        if !self.registration_mode.is_enabled() || self.reg_worker.is_some() {
+        if !self.uses_reg_worker() || self.reg_worker.is_some() {
             return Ok(());
         }
         let enable_ir = self.enable_ir;
-        let register_color = self.registration_mode.registers_color();
-        self.reg_handoff.ensure_allocated(enable_ir);
-        let mut work = self.reg_work.take().unwrap_or_else(|| V2RegWorkBufs {
-            depth: Box::new([]),
-            ir: Box::new([]),
-        });
-        work.ensure_allocated(enable_ir);
+        let gpu_fused_reg = self.uses_gpu_fused_reg();
+        let enable_cdm = gpu_fused_reg && self.registration_mode.registers_color();
+        self.reg_handoff.ensure_allocated(enable_ir, enable_cdm);
+        let mut work = self
+            .reg_work
+            .take()
+            .unwrap_or_else(V2RegWorkBufs::new_empty);
+        work.ensure_allocated(enable_ir, enable_cdm);
         let mut pipeline = self
             .reg_pipeline
             .take()
@@ -849,6 +912,7 @@ impl V2KinectSource {
 
         let handoff = Arc::clone(&self.reg_handoff);
         let latest_color = Arc::clone(&self.latest_color);
+        let register_color_active = Arc::clone(&self.register_color_active);
         let user_depth_cb = Arc::clone(&self.user_depth_cb);
         let user_color_cb = Arc::clone(&self.user_color_cb);
         let user_registered_color_cb = Arc::clone(&self.user_registered_color_cb);
@@ -865,7 +929,8 @@ impl V2KinectSource {
                     &user_registered_color_cb,
                     dims,
                     enable_ir,
-                    register_color,
+                    &register_color_active,
+                    gpu_fused_reg,
                     &mut work,
                 );
                 (work, pipeline)
@@ -897,18 +962,14 @@ impl V2KinectSource {
 
         let dims = self.metadata.depth_dimensions;
         let enable_ir = self.enable_ir;
-        let use_reg = self.registration_mode.is_enabled();
-        let user_depth_cb = Arc::clone(&self.user_depth_cb);
-        let reg_handoff = Arc::clone(&self.reg_handoff);
-
-        self.dev.set_depth_callback(move |frame| {
-            let timestamp = FrameTimestamp {
-                device_ticks: u64::from(frame.timestamp),
-                monotonic_ns: Some(host_monotonic_ns()),
-                sequence: Some(frame.sequence),
-            };
-
-            if !use_reg {
+        if !self.uses_reg_worker() {
+            let user_depth_cb = Arc::clone(&self.user_depth_cb);
+            self.dev.set_depth_callback(move |frame| {
+                let timestamp = FrameTimestamp {
+                    device_ticks: u64::from(frame.timestamp),
+                    monotonic_ns: Some(host_monotonic_ns()),
+                    sequence: Some(frame.sequence),
+                };
                 if let Some(cb) = user_depth_cb
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -921,10 +982,24 @@ impl V2KinectSource {
                         timestamp,
                     });
                 }
-                return;
-            }
+            });
+            return;
+        }
 
-            reg_handoff.submit(timestamp, frame.depth, frame.ir, enable_ir);
+        let reg_handoff = Arc::clone(&self.reg_handoff);
+        self.dev.set_depth_swap_callback(move |frame| {
+            let timestamp = FrameTimestamp {
+                device_ticks: u64::from(frame.timestamp),
+                monotonic_ns: Some(host_monotonic_ns()),
+                sequence: Some(frame.sequence),
+            };
+            reg_handoff.submit_swap(
+                timestamp,
+                frame.depth,
+                frame.ir,
+                frame.color_depth_map,
+                enable_ir,
+            );
         });
     }
 
@@ -936,15 +1011,18 @@ impl V2KinectSource {
 
         if self.registration_mode.registers_color() {
             let latest_color = Arc::clone(&self.latest_color);
-            self.dev.set_color_callback(move |frame| {
-                LatestColorSlot::update_from_bgrx_unlocked(&latest_color, frame.bgrx);
+            self.dev.set_color_swap_callback(move |frame| {
+                LatestColorSlot::swap_from_color(&latest_color, frame.pixels, frame.format);
             });
         } else {
             let Some(dims) = self.metadata.color_dimensions else {
                 return;
             };
             let user_color_cb = Arc::clone(&self.user_color_cb);
-            self.dev.set_color_callback(move |frame| {
+            // Use `set_color_swap_callback` (without swapping) so we observe `frame.format`
+            // directly and emit zero-copy `ColorPixels::Bgrx32` or `ColorPixels::Rgba8` matching
+            // the live `Freenect2Device` decoder format.
+            self.dev.set_color_swap_callback(move |frame| {
                 let timestamp = FrameTimestamp {
                     device_ticks: u64::from(frame.timestamp),
                     monotonic_ns: Some(host_monotonic_ns()),
@@ -957,7 +1035,7 @@ impl V2KinectSource {
                 {
                     cb(ColorFrame {
                         dimensions: dims,
-                        pixels: ColorPixels::Bgrx32(frame.bgrx),
+                        pixels: color_pixels_from_v2(frame.format, frame.pixels.as_slice()),
                         timestamp,
                     });
                 }
@@ -984,23 +1062,32 @@ impl DepthSource for V2KinectSource {
             return Err(OpenKinectError::InvalidState("v2 source already started"));
         }
 
-        if self.registration_mode.is_enabled() {
-            let register_color = self.registration_mode.registers_color();
+        let gpu_fused_reg = self.uses_gpu_fused_reg();
+        let use_worker = self.uses_reg_worker();
+        let register_color = self.registration_mode.registers_color();
+
+        #[cfg(feature = "wgpu")]
+        if gpu_fused_reg {
+            self.sync_wgpu_output_mode()?;
+        }
+
+        if use_worker {
             if register_color {
                 self.latest_color
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .ensure_allocated();
-                if self.registered.any_for_registration(true) {
+                if self.wants_registered_color() {
                     self.wire_color_callback();
                 }
             }
             self.reg_handoff.set_accepting(false);
-            self.reg_handoff.ensure_allocated(self.enable_ir);
+            self.reg_handoff
+                .ensure_allocated(self.enable_ir, gpu_fused_reg && register_color);
             let pipeline = self
                 .reg_pipeline
                 .get_or_insert_with(V2RegistrationPipeline::new_empty);
-            pipeline.ensure_allocated(register_color);
+            pipeline.ensure_allocated(register_color, gpu_fused_reg);
             pipeline.clear_registration();
         }
 
@@ -1023,18 +1110,20 @@ impl DepthSource for V2KinectSource {
                     "missing Kinect v2 IR/color calibration parameters for registration",
                 ));
             };
-            let registration = match Registration::new(ir, color) {
-                Ok(reg) => reg,
-                Err(err) => {
-                    let _ = self.dev.stop();
-                    self.reg_handoff.request_stop();
-                    return Err(err.into());
-                }
-            };
-            self.reg_pipeline
-                .get_or_insert_with(V2RegistrationPipeline::new_empty)
-                .install_registration(registration);
-            if let Err(err) = self.spawn_reg_worker() {
+            if !gpu_fused_reg {
+                let registration = match Registration::new(ir, color) {
+                    Ok(reg) => reg,
+                    Err(err) => {
+                        let _ = self.dev.stop();
+                        self.reg_handoff.request_stop();
+                        return Err(err.into());
+                    }
+                };
+                self.reg_pipeline
+                    .get_or_insert_with(V2RegistrationPipeline::new_empty)
+                    .install_registration(registration);
+            }
+            if use_worker && let Err(err) = self.spawn_reg_worker() {
                 let _ = self.dev.stop();
                 self.reg_handoff.request_stop();
                 return Err(err);
@@ -1063,11 +1152,7 @@ impl DepthSource for V2KinectSource {
             return Err(OpenKinectError::V2(Freenect2Error::DeviceDisconnected));
         }
 
-        let wait = match timeout {
-            Some(dur) if dur > Duration::ZERO => dur.min(MAX_POLL_WAIT),
-            None if self.streaming => DEFAULT_POLL_WAIT,
-            Some(_) | None => Duration::ZERO,
-        };
+        let wait = poll_wait_duration(timeout, self.streaming);
         if wait > Duration::ZERO {
             std::thread::sleep(wait);
             if self.dev.is_device_disconnected() {
@@ -1208,7 +1293,7 @@ mod tests {
             .ensure_allocated();
 
         let mut pipeline = V2RegistrationPipeline::new_empty();
-        pipeline.ensure_allocated(true);
+        pipeline.ensure_allocated(true, false);
 
         // Before calibration is installed, depth frames are safely skipped.
         let raw_depth = vec![1200.0_f32; DEPTH_PIXELS];
@@ -1219,7 +1304,7 @@ mod tests {
 
         pipeline.install_registration(registration);
         let undist_ptr = pipeline.undistorted.as_ptr();
-        let reg_ptr = pipeline.registered_bgrx.as_ptr();
+        let reg_ptr = pipeline.registered_color.as_ptr();
 
         // Before first color frame arrives, falls back cleanly to `undistort_depth`.
         assert_eq!(
@@ -1239,7 +1324,7 @@ mod tests {
         latest_color
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .update_from_bgrx(&color_bgrx);
+            .update_from_color(&color_bgrx, RgbOutputFormat::Bgrx);
 
         // Multiple consecutive 30 FPS depth frames succeed using the same latest color frame
         // without blocking or reallocating output buffers.
@@ -1249,10 +1334,11 @@ mod tests {
                 Some(true)
             );
             assert_eq!(pipeline.undistorted.as_ptr(), undist_ptr);
-            assert_eq!(pipeline.registered_bgrx.as_ptr(), reg_ptr);
+            assert_eq!(pipeline.registered_color.as_ptr(), reg_ptr);
+            assert_eq!(pipeline.local_color_format, RgbOutputFormat::Bgrx);
             let center_base = (DEPTH_PIXELS / 2) * 4;
             assert_eq!(
-                &pipeline.registered_bgrx[center_base..center_base + 4],
+                &pipeline.registered_color[center_base..center_base + 4],
                 &[10, 20, 30, 0xFF]
             );
         }
@@ -1275,15 +1361,16 @@ mod tests {
         assert_eq!(pipeline.undistorted.as_ptr(), undist_ptr);
 
         // Restart cycle reuses pre-allocated buffers without heap reallocation.
-        pipeline.ensure_allocated(true);
+        pipeline.ensure_allocated(true, false);
         assert_eq!(pipeline.undistorted.as_ptr(), undist_ptr);
-        assert_eq!(pipeline.registered_bgrx.as_ptr(), reg_ptr);
+        assert_eq!(pipeline.registered_color.as_ptr(), reg_ptr);
         assert_eq!(pipeline.local_color_gen, 0);
         Ok(())
     }
 
     #[test]
-    fn triple_buffered_handoff_delivers_latest_frames_and_recovers_from_callback_panic()
+    #[allow(clippy::too_many_lines)]
+    fn zero_copy_swap_handoff_delivers_latest_frames_and_recovers_from_callback_panic()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::AtomicUsize;
 
@@ -1299,23 +1386,26 @@ mod tests {
         for px in color_bgrx.as_chunks_mut::<4>().0 {
             *px = [11, 22, 33, 0xFF];
         }
-        LatestColorSlot::update_from_bgrx_unlocked(&latest_color, &color_bgrx);
-        assert_eq!(
-            latest_color
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .generation,
-            1
-        );
+        let orig_color_ptr = color_bgrx.as_ptr();
+        LatestColorSlot::swap_from_color(&latest_color, &mut color_bgrx, RgbOutputFormat::Bgrx);
+        {
+            let guard = latest_color.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(guard.generation, 1);
+            // O(1) swap moved the original allocation straight into `published`.
+            assert_eq!(guard.published.as_ptr(), orig_color_ptr);
+            assert_eq!(color_bgrx.len(), COLOR_FRAME_BYTES);
+            assert_ne!(color_bgrx.as_ptr(), orig_color_ptr);
+        }
 
         let mut pipeline = V2RegistrationPipeline::new_empty();
-        pipeline.ensure_allocated(true);
+        pipeline.ensure_allocated(true, false);
         pipeline.install_registration(registration);
 
         let handoff = Arc::new(V2RegHandoff::new());
-        handoff.ensure_allocated(true);
+        handoff.ensure_allocated(true, false);
         handoff.set_accepting(true);
 
+        let register_color_active = Arc::new(AtomicBool::new(true));
         let delivered_depth = Arc::new(AtomicUsize::new(0));
         let delivered_reg_color = Arc::new(AtomicUsize::new(0));
         let last_seq = Arc::new(AtomicUsize::new(0));
@@ -1340,14 +1430,12 @@ mod tests {
                 rc_cnt.fetch_add(1, Ordering::AcqRel);
             }))));
 
-        let mut work = V2RegWorkBufs {
-            depth: Box::new([]),
-            ir: Box::new([]),
-        };
-        work.ensure_allocated(true);
+        let mut work = V2RegWorkBufs::new_empty();
+        work.ensure_allocated(true, false);
 
         let w_handoff = Arc::clone(&handoff);
         let w_color = Arc::clone(&latest_color);
+        let w_reg_active = Arc::clone(&register_color_active);
         let w_depth_cb = Arc::clone(&user_depth_cb);
         let w_color_cb = Arc::clone(&user_color_cb);
         let w_reg_cb = Arc::clone(&user_registered_color_cb);
@@ -1362,27 +1450,33 @@ mod tests {
                 &w_reg_cb,
                 dims,
                 true,
-                true,
+                &w_reg_active,
+                false,
                 &mut work,
             );
             (work, pipeline)
         });
 
-        let raw_depth = vec![1200.0_f32; DEPTH_PIXELS];
-        let raw_ir = vec![500.0_f32; DEPTH_PIXELS];
+        let mut raw_depth = vec![1200.0_f32; DEPTH_PIXELS];
+        let mut raw_ir = vec![500.0_f32; DEPTH_PIXELS];
 
         // Frame 1 triggers simulated panic in user_depth_cb; subsequent frames must still deliver.
         for seq in 1..=5_u32 {
-            handoff.submit(
+            raw_depth.fill(1200.0_f32);
+            raw_ir.fill(500.0_f32);
+            handoff.submit_swap(
                 FrameTimestamp {
                     device_ticks: u64::from(seq),
                     monotonic_ns: Some(u64::from(seq) * 33_000_000),
                     sequence: Some(seq),
                 },
-                &raw_depth,
-                &raw_ir,
+                &mut raw_depth,
+                &mut raw_ir,
+                None,
                 true,
             );
+            assert_eq!(raw_depth.len(), DEPTH_PIXELS);
+            assert_eq!(raw_ir.len(), DEPTH_PIXELS);
             std::thread::sleep(Duration::from_millis(25));
         }
 
@@ -1399,6 +1493,161 @@ mod tests {
         assert!(delivered_depth.load(Ordering::Acquire) >= 2);
         assert!(delivered_reg_color.load(Ordering::Acquire) >= 1);
         assert_eq!(last_seq.load(Ordering::Acquire), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn poll_wait_duration_aligns_non_blocking_and_default_waits() {
+        // Some(ZERO) is ALWAYS non-blocking, even when streaming.
+        assert_eq!(
+            poll_wait_duration(Some(Duration::ZERO), true),
+            Duration::ZERO
+        );
+        assert_eq!(
+            poll_wait_duration(Some(Duration::ZERO), false),
+            Duration::ZERO
+        );
+        assert_eq!(poll_wait_duration(None, true), DEFAULT_POLL_WAIT);
+        assert_eq!(poll_wait_duration(None, false), Duration::ZERO);
+        assert_eq!(
+            poll_wait_duration(Some(Duration::from_millis(7)), true),
+            Duration::from_millis(7)
+        );
+        assert_eq!(
+            poll_wait_duration(Some(Duration::from_millis(500)), true),
+            MAX_POLL_WAIT
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_fused_cdm_gather_and_dynamic_mute_skip_cpu_registration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::AtomicUsize;
+
+        // Verify fused GPU CDM gather path runs without installing any CPU `Registration` and
+        // respects dynamic muting (`register_color_active = false`).
+        let latest_color = Arc::new(Mutex::new(LatestColorSlot::new_empty()));
+        latest_color
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ensure_allocated();
+        let mut color_bgrx = vec![0_u8; COLOR_FRAME_BYTES];
+        // Pixel index 42 holds a distinctive RGBA8 value.
+        color_bgrx[42 * 4..42 * 4 + 4].copy_from_slice(&[7, 8, 9, 0xFF]);
+        LatestColorSlot::swap_from_color(&latest_color, &mut color_bgrx, RgbOutputFormat::Rgba);
+
+        let mut pipeline = V2RegistrationPipeline::new_empty();
+        pipeline.ensure_allocated(true, true);
+        // GPU fused path skips allocating the redundant CPU undistorted buffer.
+        assert!(pipeline.undistorted.is_empty());
+
+        let handoff = Arc::new(V2RegHandoff::new());
+        handoff.ensure_allocated(false, true);
+        handoff.set_accepting(true);
+
+        let register_color_active = Arc::new(AtomicBool::new(true));
+        let depth_seen = Arc::new(AtomicUsize::new(0));
+        let color_seen = Arc::new(AtomicUsize::new(0));
+        let gathered_px_ok = Arc::new(AtomicBool::new(false));
+
+        let d_cnt = Arc::clone(&depth_seen);
+        let user_depth_cb: Arc<Mutex<Option<DepthCallback>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |frame| {
+                assert!(frame.ir.is_none());
+                assert_eq!(
+                    frame.pixels.as_mm_f32().and_then(|s| s.first().copied()),
+                    Some(1234.5_f32)
+                );
+                d_cnt.fetch_add(1, Ordering::AcqRel);
+            }))));
+        let user_color_cb: Arc<Mutex<Option<ColorCallback>>> = Arc::new(Mutex::new(None));
+        let c_cnt = Arc::clone(&color_seen);
+        let c_ok = Arc::clone(&gathered_px_ok);
+        let user_registered_color_cb: Arc<Mutex<Option<ColorCallback>>> =
+            Arc::new(Mutex::new(Some(Box::new(move |frame| {
+                let bytes = frame.pixels.as_rgba8().unwrap_or(&[]);
+                if bytes.len() >= 8 && bytes[0..4] == [7, 8, 9, 0xFF] && bytes[4..8] == [0, 0, 0, 0]
+                {
+                    c_ok.store(true, Ordering::Release);
+                }
+                c_cnt.fetch_add(1, Ordering::AcqRel);
+            }))));
+
+        let mut work = V2RegWorkBufs::new_empty();
+        work.ensure_allocated(false, true);
+
+        let w_handoff = Arc::clone(&handoff);
+        let w_color = Arc::clone(&latest_color);
+        let w_reg_active = Arc::clone(&register_color_active);
+        let w_depth_cb = Arc::clone(&user_depth_cb);
+        let w_color_cb = Arc::clone(&user_color_cb);
+        let w_reg_cb = Arc::clone(&user_registered_color_cb);
+        let dims = FrameDimensions::new(512, 424);
+        let worker = std::thread::spawn(move || {
+            run_v2_reg_worker(
+                &w_handoff,
+                &mut pipeline,
+                &w_color,
+                &w_depth_cb,
+                &w_color_cb,
+                &w_reg_cb,
+                dims,
+                false,
+                &w_reg_active,
+                true,
+                &mut work,
+            );
+            (work, pipeline)
+        });
+
+        let mut depth_buf = vec![1234.5_f32; DEPTH_PIXELS];
+        let mut ir_buf = Vec::new();
+        let mut cdm_buf = vec![-1_i32; DEPTH_PIXELS];
+        cdm_buf[0] = 42;
+        handoff.submit_swap(
+            FrameTimestamp {
+                device_ticks: 1,
+                monotonic_ns: Some(1_000),
+                sequence: Some(1),
+            },
+            &mut depth_buf,
+            &mut ir_buf,
+            Some(&mut cdm_buf),
+            false,
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while color_seen.load(Ordering::Acquire) < 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(depth_seen.load(Ordering::Acquire), 1);
+        assert_eq!(color_seen.load(Ordering::Acquire), 1);
+        assert!(gathered_px_ok.load(Ordering::Acquire));
+
+        // Now mute color registration: depth still arrives, registered color is skipped.
+        register_color_active.store(false, Ordering::Release);
+        depth_buf.fill(1234.5_f32);
+        handoff.submit_swap(
+            FrameTimestamp {
+                device_ticks: 2,
+                monotonic_ns: Some(2_000),
+                sequence: Some(2),
+            },
+            &mut depth_buf,
+            &mut ir_buf,
+            None,
+            false,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while depth_seen.load(Ordering::Acquire) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(depth_seen.load(Ordering::Acquire), 2);
+        assert_eq!(color_seen.load(Ordering::Acquire), 1);
+
+        handoff.request_stop();
+        let _ = worker.join().map_err(|_| "worker panicked")?;
         Ok(())
     }
 }

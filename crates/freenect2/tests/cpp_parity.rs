@@ -1,3 +1,4 @@
+use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -1114,7 +1115,7 @@ fn parity_serial_firmware_status_color_responses() -> TestResult {
 
     // SerialNumberResponse
     let mut full_serial = vec![0_u8; 128];
-    for (i, ch) in b"012345678901".iter().enumerate() {
+    for (i, ch) in b"051864434747".iter().enumerate() {
         full_serial[i * 2] = *ch;
         full_serial[i * 2 + 1] = 0xAA; // non-zero UTF-16LE high byte ignored by C++
     }
@@ -1682,75 +1683,54 @@ fn compare_f32_slices(label: &str, rust: &[f32], cpp: &[f32]) -> Result<ParitySt
     })
 }
 
-fn realistic_ir_params() -> IrCameraParams {
-    IrCameraParams {
-        fx: 365.729_3,
-        fy: 365.729_3,
-        cx: 257.603_8,
-        cy: 206.867,
-        k1: 0.086_768_14,
-        k2: -0.267_656_4,
-        k3: 0.101_132_5,
-        p1: 0.0,
-        p2: 0.0,
-    }
+fn json_field_str<'a>(json: &'a str, key: &str) -> Result<&'a str, Box<dyn std::error::Error>> {
+    let needle = format!("\"{key}\":");
+    let pos = json
+        .find(&needle)
+        .ok_or_else(|| format!("missing JSON key {key}"))?;
+    let after = json[pos + needle.len()..].trim_start();
+    let end = after
+        .find([',', '\n', '}'])
+        .ok_or_else(|| format!("unterminated JSON value for {key}"))?;
+    Ok(after[..end].trim())
 }
 
-fn reference_ir_param_profiles() -> Vec<(&'static str, IrCameraParams)> {
-    let base = realistic_ir_params();
-    vec![
-        ("factory_nominal", base),
-        (
-            "factory_shifted_center",
-            IrCameraParams {
-                fx: 366.193,
-                fy: 366.193,
-                cx: 254.878,
-                cy: 205.395,
-                k1: 0.090_547_4,
-                k2: -0.268_19,
-                k3: 0.095_086_2,
-                p1: 0.0,
-                p2: 0.0,
-            },
-        ),
-        (
-            "factory_wide_fov",
-            IrCameraParams {
-                fx: 364.426,
-                fy: 364.426,
-                cx: 259.112,
-                cy: 209.402,
-                k1: 0.082_115,
-                k2: -0.258_92,
-                k3: 0.091_420,
-                p1: 0.0,
-                p2: 0.0,
-            },
-        ),
-        (
-            "synthetic_tangential",
-            IrCameraParams {
-                p1: 0.001_8,
-                p2: -0.002_3,
-                ..base
-            },
-        ),
-        (
-            "synthetic_zero_distortion",
-            IrCameraParams {
-                fx: 360.0,
-                fy: 362.5,
-                cx: 255.25,
-                cy: 211.75,
-                k1: 0.0,
-                k2: 0.0,
-                k3: 0.0,
-                p1: 0.0,
-                p2: 0.0,
-            },
-        ),
-    ]
+fn json_f32(json: &str, key: &str) -> Result<f32, Box<dyn std::error::Error>> {
+    let val_f64: f64 = json_field_str(json, key)?.parse()?;
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(val_f64 as f32)
+}
+
+fn try_load_caldera_ir_intrinsics(
+    test_name: &str,
+    meta_name: &str,
+) -> Result<Option<IrCameraParams>, Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("failed to locate workspace root")?;
+    let path = root.join("testdata/caldera_kint/clips").join(meta_name);
+    if !path.exists() {
+        eprintln!("SKIP {test_name}: {} not present", path.display());
+        return Ok(None);
+    }
+    let json = fs::read_to_string(path)?;
+    let ir_start = json
+        .find("\"ir_intrinsics\"")
+        .ok_or("missing ir_intrinsics block")?;
+    let ir_json = &json[ir_start..];
+    Ok(Some(IrCameraParams {
+        fx: json_f32(ir_json, "fx")?,
+        fy: json_f32(ir_json, "fy")?,
+        cx: json_f32(ir_json, "cx")?,
+        cy: json_f32(ir_json, "cy")?,
+        k1: json_f32(ir_json, "k1")?,
+        k2: json_f32(ir_json, "k2")?,
+        k3: json_f32(ir_json, "k3")?,
+        p1: json_f32(ir_json, "p1")?,
+        p2: json_f32(ir_json, "p2")?,
+    }))
 }
 
 fn build_synthetic_p0_response(rng: &mut Xorshift64) -> Vec<u8> {
@@ -1955,12 +1935,48 @@ fn build_synthetic_tof_scene_ramp_and_spikes(
 }
 
 #[test]
-fn parity_ir_camera_tables_against_cpp() -> TestResult {
-    let test_name = "parity_ir_camera_tables_against_cpp";
+fn parity_ir_camera_tables_against_caldera_kint_intrinsics() -> TestResult {
+    let test_name = "parity_ir_camera_tables_against_caldera_kint_intrinsics";
     let Some(mut lib_oracle) = CppOracle::try_spawn_lib(test_name)? else {
         return Ok(());
     };
-    let cases = reference_ir_param_profiles();
+    let meta_files = [
+        "v2_canyon_depth_5f.cdump.meta.json",
+        "v2_charuco_rgb_5f.cdump.meta.json",
+        "v2_flat_depth_5f.cdump.meta.json",
+        "v2_hands_moving_rgb_5f.cdump.meta.json",
+        "v2_static_flat_rgb_5f.cdump.meta.json",
+    ];
+
+    let mut cases: Vec<(String, IrCameraParams)> = Vec::new();
+    for name in meta_files {
+        let Some(params) = try_load_caldera_ir_intrinsics(test_name, name)? else {
+            return Ok(());
+        };
+        cases.push((name.to_owned(), params));
+    }
+    cases.push((
+        "synthetic_tangential".to_owned(),
+        IrCameraParams {
+            p1: 0.001_8,
+            p2: -0.002_3,
+            ..cases[0].1
+        },
+    ));
+    cases.push((
+        "synthetic_zero_distortion".to_owned(),
+        IrCameraParams {
+            fx: 360.0,
+            fy: 362.5,
+            cx: 255.25,
+            cy: 211.75,
+            k1: 0.0,
+            k2: 0.0,
+            k3: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        },
+    ));
 
     for (label, params) in &cases {
         let (cpp_x, cpp_z, c_lut) = lib_oracle.ir_camera_tables(params)?;
@@ -2275,7 +2291,11 @@ fn parity_cpu_tof_all_filter_combinations_real_intrinsics() -> TestResult {
     };
     let mut rng = Xorshift64(0x2026_1208_CAFE_F00D);
 
-    let ir_params = realistic_ir_params();
+    let Some(ir_params) =
+        try_load_caldera_ir_intrinsics(test_name, "v2_canyon_depth_5f.cdump.meta.json")?
+    else {
+        return Ok(());
+    };
     let ir_tables = IrCameraTables::new(ir_params)?;
     let p0_buf = build_synthetic_p0_response(&mut rng);
     let p0_tables = P0Tables::from_command_response(&p0_buf)?;
@@ -2475,7 +2495,11 @@ fn parity_wgpu_tof_all_filter_combinations_real_intrinsics() -> TestResult {
     };
     let mut rng = Xorshift64(0x2026_1208_CAFE_F00D);
 
-    let ir_params = realistic_ir_params();
+    let Some(ir_params) =
+        try_load_caldera_ir_intrinsics(test_name, "v2_canyon_depth_5f.cdump.meta.json")?
+    else {
+        return Ok(());
+    };
     let ir_tables = IrCameraTables::new(ir_params)?;
     let p0_buf = build_synthetic_p0_response(&mut rng);
     let p0_tables = P0Tables::from_command_response(&p0_buf)?;
@@ -2635,7 +2659,13 @@ fn negative_tof_cpu_rejections() -> TestResult {
         ))
     );
 
-    let valid_ir = realistic_ir_params();
+    let Some(valid_ir) = try_load_caldera_ir_intrinsics(
+        "negative_tof_cpu_rejections",
+        "v2_flat_depth_5f.cdump.meta.json",
+    )?
+    else {
+        return Ok(());
+    };
     proc.load_ir_camera_params(valid_ir)?;
     assert_eq!(
         proc.process(&pkt[..DEPTH_MIN_PACKET_BYTES - 1], &mut ir, &mut depth),
@@ -2685,29 +2715,29 @@ fn realistic_color_params() -> ColorCameraParams {
     }
 }
 
-fn build_synthetic_sample_depth_f32() -> Vec<f32> {
-    let mut out = vec![0.0_f32; DEPTH_PIXELS];
-    for y in 0..DEPTH_HEIGHT {
-        for x in 0..DEPTH_WIDTH {
-            let idx = y * DEPTH_WIDTH + x;
-            if !(6..DEPTH_WIDTH - 6).contains(&x) || !(4..DEPTH_HEIGHT - 4).contains(&y) {
-                out[idx] = 0.0;
-            } else if (160..320).contains(&x) && (120..290).contains(&y) {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    out[idx] = 950.0 + ((x - 160) as f32) * 2.5 + ((y - 120) as f32) * 1.25;
-                }
-            } else if ((x + y) % 97) == 0 {
-                out[idx] = 0.0;
-            } else {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    out[idx] = 2_100.0 + (x as f32) * 3.0 + (y as f32) * 2.0;
-                }
-            }
-        }
+fn try_load_caldera_sample_depth_f32(
+    test_name: &str,
+) -> Result<Option<Vec<f32>>, Box<dyn std::error::Error>> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let Some(root) = manifest_dir.parent().and_then(Path::parent) else {
+        return Err("failed to locate workspace root".into());
+    };
+    let path =
+        root.join("testdata/caldera_kint/clips/sample_frames/v2_frame0_depth_512x424_u16le.bin");
+    if !path.exists() {
+        eprintln!("SKIP {test_name}: {} not present", path.display());
+        return Ok(None);
     }
-    out
+    let raw = fs::read(path)?;
+    let (chunks, rem) = raw.as_chunks::<2>();
+    assert_eq!(rem, []);
+    assert_eq!(chunks.len(), DEPTH_PIXELS);
+    Ok(Some(
+        chunks
+            .iter()
+            .map(|b| f32::from(u16::from_le_bytes(*b)))
+            .collect(),
+    ))
 }
 
 fn build_synthetic_1080p_bgrx(grayscale: bool) -> Vec<u8> {
@@ -2872,8 +2902,17 @@ fn parity_registration_single_point_and_undistort() -> TestResult {
     let Some(mut lib_oracle) = CppOracle::try_spawn_lib(test_name)? else {
         return Ok(());
     };
+    let meta_files = [
+        "v2_canyon_depth_5f.cdump.meta.json",
+        "v2_charuco_rgb_5f.cdump.meta.json",
+        "v2_flat_depth_5f.cdump.meta.json",
+        "v2_hands_moving_rgb_5f.cdump.meta.json",
+        "v2_static_flat_rgb_5f.cdump.meta.json",
+    ];
     let color = realistic_color_params();
-    let sample_depth = build_synthetic_sample_depth_f32();
+    let Some(sample_depth) = try_load_caldera_sample_depth_f32(test_name)? else {
+        return Ok(());
+    };
 
     let mut point_queries = Vec::new();
     for dy in [0_i32, 1, 105, 211, 212, 320, 422, 423] {
@@ -2884,7 +2923,14 @@ fn parity_registration_single_point_and_undistort() -> TestResult {
         }
     }
 
-    for (name, ir) in reference_ir_param_profiles() {
+    for (idx, name) in meta_files.iter().enumerate() {
+        let Some(mut ir) = try_load_caldera_ir_intrinsics(test_name, name)? else {
+            return Ok(());
+        };
+        if idx == 4 {
+            ir.p1 = 0.001_5;
+            ir.p2 = -0.001_9;
+        }
         lib_oracle.reg_init(&ir, &color)?;
         let reg = Registration::new(ir, color)?;
 
@@ -3018,19 +3064,24 @@ fn parity_registration_frame_apply_all_combinations() -> TestResult {
     let Some(mut lib_oracle) = CppOracle::try_spawn_lib(test_name)? else {
         return Ok(());
     };
-    let ir = realistic_ir_params();
+    let Some(ir) = try_load_caldera_ir_intrinsics(test_name, "v2_canyon_depth_5f.cdump.meta.json")?
+    else {
+        return Ok(());
+    };
     let color_realistic = realistic_color_params();
     let mut color_edge = color_realistic;
     color_edge.my_x0y0 = -0.38;
     color_edge.mx_x0y0 = 0.08;
 
-    let sample_depth = build_synthetic_sample_depth_f32();
+    let Some(sample_depth) = try_load_caldera_sample_depth_f32(test_name)? else {
+        return Ok(());
+    };
     let sample_rgb = build_synthetic_1080p_bgrx(false);
     let (occlusion_depth, occlusion_rgb) = build_occlusion_depth_and_color();
 
     let scenes: [(&str, &ColorCameraParams, &[f32], &[u8]); 2] = [
         (
-            "synthetic_depth_scene",
+            "caldera_sample",
             &color_realistic,
             &sample_depth,
             &sample_rgb,
@@ -3056,7 +3107,10 @@ fn parity_registration_point_xyz_and_xyzrgb() -> TestResult {
     let Some(mut lib_oracle) = CppOracle::try_spawn_lib(test_name)? else {
         return Ok(());
     };
-    let ir = realistic_ir_params();
+    let Some(ir) = try_load_caldera_ir_intrinsics(test_name, "v2_canyon_depth_5f.cdump.meta.json")?
+    else {
+        return Ok(());
+    };
     let color = realistic_color_params();
     lib_oracle.reg_init(&ir, &color)?;
     let mut reg = Registration::new(ir, color)?;
@@ -3148,7 +3202,13 @@ fn check_negative_registration_params(ir: IrCameraParams, color: ColorCameraPara
 
 #[test]
 fn negative_stage2_3_rejections() -> TestResult {
-    let ir = realistic_ir_params();
+    let Some(ir) = try_load_caldera_ir_intrinsics(
+        "negative_stage2_3_rejections",
+        "v2_canyon_depth_5f.cdump.meta.json",
+    )?
+    else {
+        return Ok(());
+    };
     let color = realistic_color_params();
     check_negative_registration_params(ir, color);
 

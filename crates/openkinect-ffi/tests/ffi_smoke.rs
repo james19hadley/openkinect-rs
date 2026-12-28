@@ -3,15 +3,17 @@
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_void};
 use core::mem::{MaybeUninit, align_of, offset_of, size_of};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 
 use openkinect_ffi::{
-    OK_COLOR_BGRX32, OK_COLOR_RAW, OK_COLOR_RGB24, OK_DEPTH_COMPUTE_AUTO, OK_DEPTH_MM_F32,
-    OK_DEPTH_MM_U16, OK_GENERATION_V1, OK_GENERATION_V2, OK_IR_F32, OK_IR_NONE, OK_IR_U8,
-    OK_IR_U16, OK_USB_DEFAULT, OkColorFrameView, OkDepthFrameView, OkDeviceInfo, OkDimensions,
-    OkIntrinsics, OkMetadata, OkOptions, OkSource, OkStatus, ok_clear_error,
+    OK_COLOR_BGRX32, OK_COLOR_RAW, OK_COLOR_RGB24, OK_COLOR_RGBA8, OK_DEPTH_COMPUTE_AUTO,
+    OK_DEPTH_MM_F32, OK_DEPTH_MM_U16, OK_GENERATION_V1, OK_GENERATION_V2, OK_IR_F32, OK_IR_NONE,
+    OK_IR_U8, OK_IR_U16, OK_USB_DEFAULT, OkColorFrameView, OkDepthFrameView, OkDeviceInfo,
+    OkDimensions, OkIntrinsics, OkMetadata, OkOptions, OkSource, OkStatus, ok_clear_error,
     ok_color_view_to_rgb24, ok_color_view_to_rgba8, ok_depth_view_ir_to_f32,
     ok_depth_view_ir_to_u16, ok_depth_view_to_f32, ok_depth_view_to_u16, ok_depth_view_to_xyz,
     ok_discover_devices, ok_host_monotonic_ns, ok_last_error, ok_mock_push_depth_f32,
@@ -189,6 +191,7 @@ fn ffi_mock_v2_f32_roundtrip() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn ffi_mock_v1_u16_and_color_roundtrip() {
     let mut src_v1: *mut OkSource = ptr::null_mut();
     unsafe {
@@ -259,6 +262,40 @@ fn ffi_mock_v1_u16_and_color_roundtrip() {
         );
     }
     assert_eq!(rgba, [30, 20, 10, 255, 60, 50, 40, 255]);
+
+    // OK_COLOR_RGBA8 pass-through copy and RGB24 packing.
+    let rgba_in = [11_u8, 22, 33, 255, 44, 55, 66, 0];
+    let mut rgba_out = [0_u8; 8];
+    let mut rgb24_out = [0_u8; 6];
+    let rgba_view = OkColorFrameView {
+        format: OK_COLOR_RGBA8,
+        width: 2,
+        height: 1,
+        device_ticks: 0,
+        monotonic_ns: 0,
+        sequence: 0,
+        has_monotonic_ns: 0,
+        has_sequence: 0,
+        reserved: 0,
+        data_ptr: rgba_in.as_ptr(),
+        data_len: rgba_in.len(),
+    };
+    unsafe {
+        assert_eq!(
+            ok_color_view_to_rgba8(&raw const rgba_view, rgba_out.as_mut_ptr(), rgba_out.len()),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_color_view_to_rgb24(
+                &raw const rgba_view,
+                rgb24_out.as_mut_ptr(),
+                rgb24_out.len()
+            ),
+            OkStatus::Ok
+        );
+    }
+    assert_eq!(rgba_out, rgba_in);
+    assert_eq!(rgb24_out, [11, 22, 33, 44, 55, 66]);
     assert!(size_of::<OkDepthFrameView>() >= 48);
 }
 
@@ -599,6 +636,344 @@ fn ffi_error_and_alignment_checks() {
     }
 }
 
+#[test]
+fn ffi_options_v2_color_format_validation() {
+    let base_opts = ok_options_default();
+    assert_eq!(base_opts.v2_color_format, 0);
+
+    unsafe {
+        let mut dummy_src: *mut OkSource = ptr::null_mut();
+        for valid_fmt in [
+            0_u8,
+            u8::try_from(OK_COLOR_BGRX32).unwrap_or(2),
+            u8::try_from(OK_COLOR_RGBA8).unwrap_or(4),
+        ] {
+            let opts = OkOptions {
+                v2_color_format: valid_fmt,
+                ..base_opts
+            };
+            let st = ok_source_open_by_serial(
+                OK_GENERATION_V2,
+                c"NONEXISTENT-COLOR-FMT".as_ptr(),
+                &raw const opts,
+                &raw mut dummy_src,
+            );
+            assert!(
+                matches!(
+                    st,
+                    OkStatus::DeviceNotFound | OkStatus::UnsupportedBackend | OkStatus::Driver
+                ),
+                "unexpected status for valid v2_color_format={valid_fmt}: {st:?}"
+            );
+            assert!(dummy_src.is_null());
+        }
+
+        for invalid_fmt in [
+            u8::try_from(OK_COLOR_RGB24).unwrap_or(1),
+            u8::try_from(OK_COLOR_RAW).unwrap_or(3),
+            99_u8,
+        ] {
+            let opts = OkOptions {
+                v2_color_format: invalid_fmt,
+                ..base_opts
+            };
+            let mut sentinel: *mut OkSource = ptr::dangling_mut::<OkSource>();
+            let st = ok_source_open_by_serial(
+                OK_GENERATION_V2,
+                c"NONEXISTENT-COLOR-FMT".as_ptr(),
+                &raw const opts,
+                &raw mut sentinel,
+            );
+            assert_eq!(st, OkStatus::InvalidArgument);
+            assert!(sentinel.is_null());
+        }
+    }
+}
+
+fn read_u32_le(r: &mut impl Read) -> Result<u32, Box<dyn std::error::Error>> {
+    let mut b = [0_u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u64_le(r: &mut impl Read) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut b = [0_u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+struct CdumpRawFrame {
+    timestamp_ns: u64,
+    dw: u32,
+    dh: u32,
+    depth_u16: Vec<u16>,
+    cw: u32,
+    ch: u32,
+    color_rgb: Vec<u8>,
+}
+
+fn read_cdump_prefix(
+    path: &Path,
+    max_frames: usize,
+) -> Result<Vec<CdumpRawFrame>, Box<dyn std::error::Error>> {
+    let mut f = File::open(path)?;
+    assert_eq!(read_u32_le(&mut f)?, 0x4B49_4E54);
+    assert_eq!(read_u32_le(&mut f)?, 1);
+    let total_frames = read_u32_le(&mut f)? as usize;
+    let mut reserved = [0_u8; 20];
+    f.read_exact(&mut reserved)?;
+
+    let take_n = total_frames.min(max_frames);
+    let mut frames = Vec::with_capacity(take_n);
+    for _ in 0..take_n {
+        let timestamp_ns = read_u64_le(&mut f)?;
+        let dw = read_u32_le(&mut f)?;
+        let dh = read_u32_le(&mut f)?;
+        let dsize = read_u32_le(&mut f)? as usize;
+        let mut dbytes = vec![0_u8; dsize * 2];
+        f.read_exact(&mut dbytes)?;
+        let depth_u16: Vec<u16> = dbytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_le_bytes(*p))
+            .collect();
+        let cw = read_u32_le(&mut f)?;
+        let ch = read_u32_le(&mut f)?;
+        let csize = read_u32_le(&mut f)? as usize;
+        let mut color_rgb = vec![0_u8; csize];
+        if csize > 0 {
+            f.read_exact(&mut color_rgb)?;
+        }
+        frames.push(CdumpRawFrame {
+            timestamp_ns,
+            dw,
+            dh,
+            depth_u16,
+            cw,
+            ch,
+            color_rgb,
+        });
+    }
+    Ok(frames)
+}
+
+struct ReplayState {
+    depth_count: usize,
+    color_count: usize,
+    intr: OkIntrinsics,
+    f32_buf: Vec<f32>,
+    xyz_buf: Vec<f32>,
+    rgb_buf: Vec<u8>,
+}
+
+unsafe extern "C" fn replay_on_depth(view_ptr: *const OkDepthFrameView, ctx: *mut c_void) {
+    // SAFETY: Valid pointers guaranteed by FFI callback & synchronous poll_events.
+    let view = unsafe { &*view_ptr };
+    // SAFETY: Caller passes valid `&mut ReplayState`.
+    let st = unsafe { &mut *ctx.cast::<ReplayState>() };
+    assert_eq!(
+        unsafe { ok_depth_view_to_f32(view_ptr, st.f32_buf.as_mut_ptr(), st.f32_buf.len()) },
+        OkStatus::Ok
+    );
+    assert_eq!(
+        unsafe {
+            ok_depth_view_to_xyz(
+                view_ptr,
+                &raw const st.intr,
+                st.xyz_buf.as_mut_ptr(),
+                st.xyz_buf.len(),
+            )
+        },
+        OkStatus::Ok
+    );
+    assert_eq!(view.has_monotonic_ns, 1);
+    st.depth_count += 1;
+}
+
+unsafe extern "C" fn replay_on_color(view_ptr: *const OkColorFrameView, ctx: *mut c_void) {
+    // SAFETY: Caller passes valid `&mut ReplayState`.
+    let st = unsafe { &mut *ctx.cast::<ReplayState>() };
+    assert_eq!(
+        unsafe { ok_color_view_to_rgb24(view_ptr, st.rgb_buf.as_mut_ptr(), st.rgb_buf.len()) },
+        OkStatus::Ok
+    );
+    st.color_count += 1;
+}
+
+fn cdump_default_intrinsics(width: u32) -> OkIntrinsics {
+    if width == 640 {
+        OkIntrinsics {
+            fx: 580.0,
+            fy: 580.0,
+            cx: 320.0,
+            cy: 240.0,
+            k1: 0.0,
+            k2: 0.0,
+            k3: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        }
+    } else {
+        OkIntrinsics {
+            fx: 365.7293,
+            fy: 365.7293,
+            cx: 257.6038,
+            cy: 206.867,
+            k1: 0.0,
+            k2: 0.0,
+            k3: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        }
+    }
+}
+
+fn replay_one_cdump_ffi(path: &Path, sensor_gen: u32) -> TestResult {
+    let frames = read_cdump_prefix(path, 4)?;
+    let first = frames.first().ok_or("empty cdump")?;
+    let npix = (first.dw as usize) * (first.dh as usize);
+    let intr = cdump_default_intrinsics(first.dw);
+
+    let has_color = first.cw > 0 && first.ch > 0;
+    let state = UnsafeCell::new(ReplayState {
+        depth_count: 0,
+        color_count: 0,
+        intr,
+        f32_buf: vec![0.0; npix],
+        xyz_buf: vec![0.0; npix * 3],
+        rgb_buf: if has_color {
+            vec![0; (first.cw as usize) * (first.ch as usize) * 3]
+        } else {
+            Vec::new()
+        },
+    });
+    let (f32_ptr, xyz_ptr) = {
+        // SAFETY: No callbacks registered or running yet.
+        let s = unsafe { &*state.get() };
+        (s.f32_buf.as_ptr(), s.xyz_buf.as_ptr())
+    };
+
+    let mut src: *mut OkSource = ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            ok_source_create_mock(
+                sensor_gen,
+                c"cdump-ffi".as_ptr(),
+                &raw const intr,
+                first.cw,
+                first.ch,
+                &raw mut src
+            ),
+            OkStatus::Ok
+        );
+        assert_eq!(
+            ok_source_set_depth_callback(src, Some(replay_on_depth), state.get().cast::<c_void>()),
+            OkStatus::Ok
+        );
+        if has_color {
+            assert_eq!(
+                ok_source_set_color_callback(
+                    src,
+                    Some(replay_on_color),
+                    state.get().cast::<c_void>()
+                ),
+                OkStatus::Ok
+            );
+        }
+        assert_eq!(ok_source_start(src), OkStatus::Ok);
+        for (seq, fr) in frames.iter().enumerate() {
+            let c_ptr = if fr.color_rgb.is_empty() {
+                ptr::null()
+            } else {
+                fr.color_rgb.as_ptr()
+            };
+            assert_eq!(
+                ok_mock_push_frame_u16(
+                    src,
+                    fr.dw,
+                    fr.dh,
+                    fr.depth_u16.as_ptr(),
+                    fr.depth_u16.len(),
+                    ptr::null(),
+                    0,
+                    if fr.color_rgb.is_empty() {
+                        0
+                    } else {
+                        OK_COLOR_RGB24
+                    },
+                    fr.cw,
+                    fr.ch,
+                    c_ptr,
+                    fr.color_rgb.len(),
+                    u64::try_from(seq)? * 33,
+                    fr.timestamp_ns,
+                    u32::try_from(seq)?,
+                ),
+                OkStatus::Ok
+            );
+            assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        }
+        assert_eq!(ok_source_stop(src), OkStatus::Ok);
+        ok_source_destroy(src);
+    }
+
+    let state = state.into_inner();
+    assert_eq!(state.depth_count, frames.len());
+    if has_color {
+        assert_eq!(state.color_count, frames.len());
+    }
+    assert_eq!(state.f32_buf.as_ptr(), f32_ptr);
+    assert_eq!(state.xyz_buf.as_ptr(), xyz_ptr);
+    assert!(state.xyz_buf.iter().any(|&v| v > 100.0));
+    Ok(())
+}
+
+#[test]
+fn ffi_replays_caldera_cdump_recordings_when_present() -> TestResult {
+    let Some(recordings_dir) = std::env::var_os("OPENKINECT_RECORDINGS_DIR")
+        .or_else(|| std::env::var_os("CALDERA_RECORDINGS_DIR"))
+        .map(PathBuf::from)
+    else {
+        eprintln!(
+            "SKIP ffi_replays_caldera_cdump_recordings_when_present: set OPENKINECT_RECORDINGS_DIR or CALDERA_RECORDINGS_DIR to run"
+        );
+        return Ok(());
+    };
+    if !recordings_dir.exists() {
+        eprintln!(
+            "SKIP ffi_replays_caldera_cdump_recordings_when_present: missing {}",
+            recordings_dir.display()
+        );
+        return Ok(());
+    }
+
+    let clips = [
+        ("01_static_flat.cdump", OK_GENERATION_V2),
+        (
+            "office_2026_11_25/dual_06_charuco_rgb_v1.cdump",
+            OK_GENERATION_V1,
+        ),
+        ("office_2026_12_07/01_flat_v2.cdump", OK_GENERATION_V2),
+    ];
+
+    let mut replayed_clips = 0_usize;
+    for (rel, sensor_gen) in clips {
+        let path = recordings_dir.join(rel);
+        if path.exists() {
+            replay_one_cdump_ffi(&path, sensor_gen)?;
+            replayed_clips += 1;
+        }
+    }
+
+    assert!(
+        replayed_clips > 0,
+        "expected at least one .cdump clip in {}",
+        recordings_dir.display()
+    );
+    Ok(())
+}
+
 fn find_cdylib_near_test_exe() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let deps_dir = exe.parent()?;
@@ -657,7 +1032,7 @@ fn c_and_cpp20_binaries_compile_link_and_run_cleanly() -> TestResult {
     }
 
     if Command::new("g++").arg("--version").output().is_ok() {
-        let bin_path = out_dir.join(format!("openkinect_cpp20_smoke_{pid}"));
+        let bin_path = out_dir.join(format!("openkinect_cpp20_replay_{pid}"));
         let compile = Command::new("g++")
             .args([
                 "-std=c++20",
@@ -668,7 +1043,7 @@ fn c_and_cpp20_binaries_compile_link_and_run_cleanly() -> TestResult {
                 "-I",
             ])
             .arg(&include_dir)
-            .arg(tests_dir.join("cpp20_smoke.cpp"))
+            .arg(tests_dir.join("cpp20_replay.cpp"))
             .arg(&lib_path)
             .args([&rpath_arg, "-o"])
             .arg(&bin_path)
@@ -683,12 +1058,13 @@ fn c_and_cpp20_binaries_compile_link_and_run_cleanly() -> TestResult {
         let _ = std::fs::remove_file(&bin_path);
         assert!(
             run.status.success(),
-            "C++20 smoke executable failed:\nstdout: {}\nstderr: {}",
+            "C++20 replay executable failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&run.stdout),
             String::from_utf8_lossy(&run.stderr)
         );
     }
 
+    let _ = Path::new("");
     Ok(())
 }
 
@@ -704,6 +1080,7 @@ fn ffi_abi_struct_layout_invariants() {
 
     assert_eq!(size_of::<OkOptions>(), 24);
     assert_eq!(align_of::<OkOptions>(), 4);
+    assert_eq!(offset_of!(OkOptions, v2_color_format), 15);
     assert_eq!(offset_of!(OkOptions, min_depth_mm), 16);
     assert_eq!(offset_of!(OkOptions, max_depth_mm), 20);
 
@@ -976,6 +1353,7 @@ fn ffi_rejects_invalid_tags_and_clears_callbacks() {
             OkStatus::Ok
         );
         assert_eq!(ok_source_poll_events(src, 0), OkStatus::Ok);
+        assert_eq!(ok_source_poll_events(src, -1), OkStatus::Ok);
         assert_eq!((*state.get()).frames, 1);
 
         ok_source_destroy(src);

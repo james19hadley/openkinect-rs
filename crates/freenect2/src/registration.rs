@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::error::Freenect2Error;
+use crate::pool;
 use crate::tof_cpu::validate_ir_camera_params;
 use crate::types::{
     COLOR_BGRX_BYTES_PER_PIXEL, COLOR_FRAME_BYTES, COLOR_HEIGHT, COLOR_PIXELS, COLOR_WIDTH,
@@ -38,7 +39,13 @@ const POINT_XYZ_MIN_DEPTH_M: f64 = 0.001_f64;
 const INVALID_DISTORT_U32: u32 = u32::MAX;
 const INVALID_ROW_OFF: i32 = i32::MIN;
 const COLOR_WIDTH_I32: i32 = 1920;
+const COLOR_PIXELS_I32: i32 = 1920 * 1080;
 const COLOR_PIXELS_I64: i64 = 1920 * 1080;
+/// Padded sparse `point_min` length: `1` top guard row + `1080` active rows + `1` bottom guard
+/// row (`BIGDEPTH_PIXELS = 1920 * 1082`), matching `filter_map` row indexing so active color
+/// index `c_off` sits at `c_off + COLOR_WIDTH` with `+/- 1920 +/- 2` guaranteed in-bounds for
+/// every interior pixel without per-tap bounds checks.
+const SPARSE_POINT_MIN_LEN: usize = BIGDEPTH_PIXELS;
 
 fn validate_color_camera_params(params: &ColorCameraParams) -> Result<(), Freenect2Error> {
     let all_finite = [
@@ -211,8 +218,21 @@ fn update_filter_window(
     !(0..COLOR_WIDTH_I32).contains(&color_col)
 }
 
-#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
-fn project_depth_to_color<const FILTER: bool>(
+/// Project `depth` into `undistorted` and `map_c_off` with 8-wide SIMD-friendly division.
+///
+/// Modes:
+/// - `MODE == 0`: unfiltered (fused with RGB gather in [`project_and_write_unfiltered`]).
+/// - `MODE == 1`: filtered with `bigdepth = Some` -> scatters full `5x3` erosion into `filter_map`.
+/// - `MODE == 2`: filtered with `bigdepth = None` -> scatters **1** min update per valid pixel
+///   into `sparse_point_min[c_off + COLOR_WIDTH]` (zero `7.5 MiB` `+inf` fill, 15× fewer writes;
+///   bit-exact equivalent to the `5x3` scatter since the kernel is centrally symmetric).
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::inline_always
+)]
+fn project_depth_to_color<const MODE: u8>(
     color: &ColorCameraParams,
     distort_map_u32: &[u32; DEPTH_PIXELS],
     depth_to_color_map_x: &[f32; DEPTH_PIXELS],
@@ -222,6 +242,7 @@ fn project_depth_to_color<const FILTER: bool>(
     undistorted: &mut [f32; DEPTH_PIXELS],
     map_c_off: &mut [i32; DEPTH_PIXELS],
     mut filter_map: Option<&mut [f32; BIGDEPTH_PIXELS]>,
+    mut sparse_point_min: Option<&mut [f32; SPARSE_POINT_MIN_LEN]>,
 ) -> bool {
     let color_cx = color.cx + 0.5_f32;
     let shift_m = color.shift_m;
@@ -230,31 +251,28 @@ fn project_depth_to_color<const FILTER: bool>(
 
     let mut base = 0_usize;
     while base < DEPTH_PIXELS {
-        let mut z = [0.0_f32; 4];
-        let mut valid_dist = [false; 4];
-        for k in 0..4 {
+        let mut z = [0.0_f32; 8];
+        let mut valid_dist = [false; 8];
+        for k in 0..8 {
             let d_idx = distort_map_u32[base + k];
             if let Some(&zv) = depth.get(d_idx as usize) {
                 z[k] = zv;
                 valid_dist[k] = true;
             }
         }
-        undistorted[base..base + 4].copy_from_slice(&z);
+        undistorted[base..base + 8].copy_from_slice(&z);
 
-        let mx4 = [
-            depth_to_color_map_x[base],
-            depth_to_color_map_x[base + 1],
-            depth_to_color_map_x[base + 2],
-            depth_to_color_map_x[base + 3],
-        ];
-        let mut rx = [0.0_f32; 4];
-        for k in 0..4 {
+        let mx8: &[f32; 8] = depth_to_color_map_x[base..base + 8]
+            .try_into()
+            .unwrap_or(&[0.0; 8]);
+        let mut rx = [0.0_f32; 8];
+        for k in 0..8 {
             let zk = z[k];
             let safe_z = if zk > 0.0_f32 { zk } else { 1.0_f32 };
-            rx[k] = (mx4[k] + (shift_m / safe_z)) * fx + color_cx;
+            rx[k] = (mx8[k] + (shift_m / safe_z)) * fx + color_cx;
         }
 
-        for k in 0..4 {
+        for k in 0..8 {
             let i = base + k;
             let zk = z[k];
             if !(valid_dist[k] && zk > 0.0_f32) {
@@ -280,7 +298,7 @@ fn project_depth_to_color<const FILTER: bool>(
             let c_off_i32 = c_off_64 as i32;
             map_c_off[i] = c_off_i32;
 
-            if FILTER
+            if MODE == 1
                 && let Some(fmap) = filter_map.as_deref_mut()
                 && update_filter_window(
                     fmap,
@@ -291,35 +309,206 @@ fn project_depth_to_color<const FILTER: bool>(
                 )
             {
                 dirty_full = true;
+            } else if MODE == 2
+                && let Some(pmin) = sparse_point_min.as_deref_mut()
+            {
+                // Active pixel `c_off` sits at `COLOR_WIDTH + c_off` inside `pmin` (which has
+                // 1 `+inf` guard row above and 1 `+inf` guard row below).
+                let slot = COLOR_WIDTH + usize::try_from(c_off_64).unwrap_or(0);
+                if zk < pmin[slot] {
+                    pmin[slot] = zk;
+                }
             }
         }
-        base += 4;
+        base += 8;
     }
     dirty_full
 }
 
-fn write_registered_pixels(
+/// Fused single-pass unfiltered registration (`enable_filter == false`): projects each 8-pixel
+/// chunk and gathers `rgb_chunks[c_off]` immediately without an intermediate `map_c_off`
+/// readback pass.
+#[inline(always)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::inline_always
+)]
+fn project_and_write_unfiltered(
+    color: &ColorCameraParams,
+    distort_map_u32: &[u32; DEPTH_PIXELS],
+    depth_to_color_map_x: &[f32; DEPTH_PIXELS],
+    depth_to_color_row_off: &[i32; DEPTH_PIXELS],
+    depth: &[f32; DEPTH_PIXELS],
+    rgb_chunks: &[[u8; 4]; COLOR_PIXELS],
+    undistorted: &mut [f32; DEPTH_PIXELS],
+    reg_chunks: &mut [[u8; 4]; DEPTH_PIXELS],
+    mut map_c_off: Option<&mut [i32; DEPTH_PIXELS]>,
+) {
+    let color_cx = color.cx + 0.5_f32;
+    let shift_m = color.shift_m;
+    let fx = color.fx;
+
+    let mut base = 0_usize;
+    while base < DEPTH_PIXELS {
+        let mut z = [0.0_f32; 8];
+        let mut valid_dist = [false; 8];
+        for k in 0..8 {
+            let d_idx = distort_map_u32[base + k];
+            if let Some(&zv) = depth.get(d_idx as usize) {
+                z[k] = zv;
+                valid_dist[k] = true;
+            }
+        }
+        undistorted[base..base + 8].copy_from_slice(&z);
+
+        let mx8: &[f32; 8] = depth_to_color_map_x[base..base + 8]
+            .try_into()
+            .unwrap_or(&[0.0; 8]);
+        let mut rx = [0.0_f32; 8];
+        for k in 0..8 {
+            let zk = z[k];
+            let safe_z = if zk > 0.0_f32 { zk } else { 1.0_f32 };
+            rx[k] = (mx8[k] + (shift_m / safe_z)) * fx + color_cx;
+        }
+
+        for k in 0..8 {
+            let i = base + k;
+            let zk = z[k];
+            let mut c_off_i32 = -1_i32;
+            if valid_dist[k] && zk > 0.0_f32 {
+                let rxk = rx[k];
+                if (-2_147_483_648.0_f32..2_147_483_648.0_f32).contains(&rxk) {
+                    let cx = rxk as i32;
+                    let row_off = depth_to_color_row_off[i];
+                    if row_off != INVALID_ROW_OFF {
+                        let c_off_64 = i64::from(row_off) + i64::from(cx);
+                        if (0..COLOR_PIXELS_I64).contains(&c_off_64) {
+                            c_off_i32 = c_off_64 as i32;
+                        }
+                    }
+                }
+            }
+            if let Some(cdm) = map_c_off.as_deref_mut() {
+                cdm[i] = c_off_i32;
+            }
+            reg_chunks[i] = if let Ok(c_off_u) = usize::try_from(c_off_i32)
+                && c_off_u < COLOR_PIXELS
+            {
+                rgb_chunks[c_off_u]
+            } else {
+                [0, 0, 0, 0]
+            };
+        }
+        base += 8;
+    }
+}
+
+/// Evaluate exact `5x3` morphological minimum around `c_off` from `sparse_point_min`
+/// (where active index `q` resides at `COLOR_WIDTH + q`, bordered by `+inf` guard rows).
+///
+/// Exact mathematical equivalence to `update_filter_window` + `filter_map[c_off + COLOR_WIDTH]`:
+/// every pixel `p` whose `update_filter_window` covers linear index `c_off + COLOR_WIDTH` has
+/// linear index `q = c_off + dr * 1920 + dc` (`dr in -1..=1, dc in -2..=2`, `0 <= q < COLOR_PIXELS`).
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn gather_5x3_min_from_sparse(pmin: &[f32; SPARSE_POINT_MIN_LEN], c_off_u: usize) -> f32 {
+    let center = COLOR_WIDTH + c_off_u;
+    // Fast branchless interior path: `c_off_u >= 2 && c_off_u + 2 < COLOR_PIXELS` guarantees
+    // `r0 - 2 ..= r2 + 2` all lie inside `0..BIGDEPTH_PIXELS`, with guard rows `[0..1920)` and
+    // `[COLOR_WIDTH + COLOR_PIXELS .. BIGDEPTH_PIXELS)` permanently holding `+inf`!
+    // Note: horizontal wraparound at `x == 0, 1, 1918, 1919` is intentionally matched because
+    // `update_filter_window` uses linear `flat_idx = row_base + base_col + c` across row edges!
+    if c_off_u >= 2 && c_off_u + 2 < COLOR_PIXELS {
+        let r0 = center - COLOR_WIDTH;
+        let r1 = center;
+        let r2 = center + COLOR_WIDTH;
+        let mut m4 = [pmin[r0 - 2], pmin[r0 - 1], pmin[r0], pmin[r0 + 1]];
+        let mut m_extra = pmin[r0 + 2];
+        for (i, &v) in pmin[r1 - 2..r1 + 2].iter().enumerate() {
+            if v < m4[i] {
+                m4[i] = v;
+            }
+        }
+        let v14 = pmin[r1 + 2];
+        if v14 < m_extra {
+            m_extra = v14;
+        }
+        for (i, &v) in pmin[r2 - 2..r2 + 2].iter().enumerate() {
+            if v < m4[i] {
+                m4[i] = v;
+            }
+        }
+        let v24 = pmin[r2 + 2];
+        if v24 < m_extra {
+            m_extra = v24;
+        }
+        let m01 = if m4[0] < m4[1] { m4[0] } else { m4[1] };
+        let m23 = if m4[2] < m4[3] { m4[2] } else { m4[3] };
+        let m03 = if m01 < m23 { m01 } else { m23 };
+        return if m_extra < m03 { m_extra } else { m03 };
+    }
+
+    let c_off = i32::try_from(c_off_u).unwrap_or(0);
+    let mut min_z = f32::INFINITY;
+    for dr in -1_i32..=1 {
+        let row_base = c_off + dr * COLOR_WIDTH_I32;
+        for dc in -2_i32..=2 {
+            let q = row_base + dc;
+            if (0..COLOR_PIXELS_I32).contains(&q) {
+                let v = pmin[COLOR_WIDTH + usize::try_from(q).unwrap_or(0)];
+                if v < min_z {
+                    min_z = v;
+                }
+            }
+        }
+    }
+    min_z
+}
+
+type RegWriteStripe<'a> = (&'a mut [[u8; 4]], &'a [i32], &'a [f32]);
+
+fn write_registered_pixels_from_sparse(
     rgb_chunks: &[[u8; 4]; COLOR_PIXELS],
     undistorted: &[f32; DEPTH_PIXELS],
     map_c_off: &[i32; DEPTH_PIXELS],
-    filter_map: Option<&[f32; BIGDEPTH_PIXELS]>,
+    sparse_point_min: &[f32; SPARSE_POINT_MIN_LEN],
     reg_chunks: &mut [[u8; 4]; DEPTH_PIXELS],
 ) {
-    if let Some(fmap) = filter_map {
-        let Ok(fmap_active) =
-            <&[f32; COLOR_PIXELS]>::try_from(&fmap[COLOR_WIDTH..COLOR_WIDTH + COLOR_PIXELS])
-        else {
-            return;
-        };
-        for ((dst, &c_off), &z) in reg_chunks
-            .iter_mut()
-            .zip(map_c_off.iter())
-            .zip(undistorted.iter())
-        {
+    // Split into up to 4 stripes across the shared persistent pool to boost DRAM MLP on the
+    // 8.3 MiB random RGB + sparse_point_min gathers (~0 allocs).
+    const STRIPES: usize = 4;
+    const STRIPE_LEN: usize = DEPTH_PIXELS / STRIPES;
+    let mut work: [RegWriteStripe<'_>; STRIPES] = {
+        let (s0, r0) = reg_chunks.split_at_mut(STRIPE_LEN);
+        let (s1, r1) = r0.split_at_mut(STRIPE_LEN);
+        let (s2, s3) = r1.split_at_mut(STRIPE_LEN);
+        [
+            (s0, &map_c_off[..STRIPE_LEN], &undistorted[..STRIPE_LEN]),
+            (
+                s1,
+                &map_c_off[STRIPE_LEN..2 * STRIPE_LEN],
+                &undistorted[STRIPE_LEN..2 * STRIPE_LEN],
+            ),
+            (
+                s2,
+                &map_c_off[2 * STRIPE_LEN..3 * STRIPE_LEN],
+                &undistorted[2 * STRIPE_LEN..3 * STRIPE_LEN],
+            ),
+            (
+                s3,
+                &map_c_off[3 * STRIPE_LEN..],
+                &undistorted[3 * STRIPE_LEN..],
+            ),
+        ]
+    };
+
+    pool::run_stripes_capped(STRIPES, &mut work, |(dst_s, cdm_s, u_s)| {
+        for ((dst, &c_off), &z) in dst_s.iter_mut().zip(cdm_s.iter()).zip(u_s.iter()) {
             if let Ok(c_off_u) = usize::try_from(c_off)
                 && c_off_u < COLOR_PIXELS
             {
-                let min_z = fmap_active[c_off_u];
+                let min_z = gather_5x3_min_from_sparse(sparse_point_min, c_off_u);
                 let diff = z - min_z;
                 let occluded = if diff < FILTER_TOLERANCE_SAFE_LO * z {
                     false
@@ -335,6 +524,82 @@ fn write_registered_pixels(
                 *dst = [0, 0, 0, 0];
             }
         }
+    });
+}
+
+fn reset_sparse_point_min(
+    sparse_point_min: &mut [f32; SPARSE_POINT_MIN_LEN],
+    map_c_off: &[i32; DEPTH_PIXELS],
+) {
+    for &c_off in map_c_off {
+        if let Ok(c_off_u) = usize::try_from(c_off)
+            && c_off_u < COLOR_PIXELS
+        {
+            sparse_point_min[COLOR_WIDTH + c_off_u] = f32::INFINITY;
+        }
+    }
+}
+
+fn write_registered_pixels(
+    rgb_chunks: &[[u8; 4]; COLOR_PIXELS],
+    undistorted: &[f32; DEPTH_PIXELS],
+    map_c_off: &[i32; DEPTH_PIXELS],
+    filter_map: Option<&[f32; BIGDEPTH_PIXELS]>,
+    reg_chunks: &mut [[u8; 4]; DEPTH_PIXELS],
+) {
+    const STRIPES: usize = 4;
+    const STRIPE_LEN: usize = DEPTH_PIXELS / STRIPES;
+    if let Some(fmap) = filter_map {
+        let Ok(fmap_active) =
+            <&[f32; COLOR_PIXELS]>::try_from(&fmap[COLOR_WIDTH..COLOR_WIDTH + COLOR_PIXELS])
+        else {
+            return;
+        };
+        let mut work: [RegWriteStripe<'_>; STRIPES] = {
+            let (s0, r0) = reg_chunks.split_at_mut(STRIPE_LEN);
+            let (s1, r1) = r0.split_at_mut(STRIPE_LEN);
+            let (s2, s3) = r1.split_at_mut(STRIPE_LEN);
+            [
+                (s0, &map_c_off[..STRIPE_LEN], &undistorted[..STRIPE_LEN]),
+                (
+                    s1,
+                    &map_c_off[STRIPE_LEN..2 * STRIPE_LEN],
+                    &undistorted[STRIPE_LEN..2 * STRIPE_LEN],
+                ),
+                (
+                    s2,
+                    &map_c_off[2 * STRIPE_LEN..3 * STRIPE_LEN],
+                    &undistorted[2 * STRIPE_LEN..3 * STRIPE_LEN],
+                ),
+                (
+                    s3,
+                    &map_c_off[3 * STRIPE_LEN..],
+                    &undistorted[3 * STRIPE_LEN..],
+                ),
+            ]
+        };
+        pool::run_stripes_capped(STRIPES, &mut work, |(dst_s, cdm_s, u_s)| {
+            for ((dst, &c_off), &z) in dst_s.iter_mut().zip(cdm_s.iter()).zip(u_s.iter()) {
+                if let Ok(c_off_u) = usize::try_from(c_off)
+                    && c_off_u < COLOR_PIXELS
+                {
+                    let min_z = fmap_active[c_off_u];
+                    let diff = z - min_z;
+                    let occluded = if diff < FILTER_TOLERANCE_SAFE_LO * z {
+                        false
+                    } else {
+                        diff / z > FILTER_TOLERANCE
+                    };
+                    *dst = if occluded {
+                        [0, 0, 0, 0]
+                    } else {
+                        rgb_chunks[c_off_u]
+                    };
+                } else {
+                    *dst = [0, 0, 0, 0];
+                }
+            }
+        });
     } else {
         for (dst, &c_off) in reg_chunks.iter_mut().zip(map_c_off.iter()) {
             if let Ok(c_off_u) = usize::try_from(c_off)
@@ -363,10 +628,10 @@ pub struct Registration {
     depth_to_color_map_y: Box<[f32]>,
     depth_to_color_map_yi: Box<[i32]>,
     depth_to_color_row_off: Box<[i32]>,
-    scratch_filter_reset_range: (usize, usize),
-    scratch_filter_dirty_full: bool,
+    x_factor: Box<[f64]>,
+    y_factor: Box<[f64]>,
     scratch_color_depth_map: Box<[i32]>,
-    scratch_filter_map: Box<[f32]>,
+    scratch_point_min: Box<[f32]>,
 }
 
 impl Registration {
@@ -390,8 +655,6 @@ impl Registration {
         let mut depth_to_color_map_y = vec![0.0_f32; DEPTH_PIXELS].into_boxed_slice();
         let mut depth_to_color_map_yi = vec![0_i32; DEPTH_PIXELS].into_boxed_slice();
         let mut depth_to_color_row_off = vec![INVALID_ROW_OFF; DEPTH_PIXELS].into_boxed_slice();
-        let mut min_filter_row = BIGDEPTH_HEIGHT;
-        let mut max_filter_row = 0_usize;
 
         let width_i32 = i32::try_from(DEPTH_WIDTH).unwrap_or(512);
         let height_i32 = i32::try_from(DEPTH_HEIGHT).unwrap_or(424);
@@ -422,32 +685,26 @@ impl Registration {
                 depth_to_color_map_yi[idx] = cy;
                 depth_to_color_row_off[idx] =
                     cy.checked_mul(COLOR_WIDTH_I32).unwrap_or(INVALID_ROW_OFF);
-
-                if dist_index >= 0 && depth_to_color_row_off[idx] != INVALID_ROW_OFF {
-                    let cy_isize = cy as isize;
-                    // `update_filter_window` writes rows `cy..=cy+2` and edge wraparound can touch
-                    // `row - 1` or `row + 1` via `c in -2..=2` on column boundaries.
-                    let lo = usize::try_from(cy_isize.saturating_sub(1))
-                        .unwrap_or(0)
-                        .min(BIGDEPTH_HEIGHT);
-                    let hi = usize::try_from(cy_isize.saturating_add(4))
-                        .unwrap_or(0)
-                        .min(BIGDEPTH_HEIGHT);
-                    if lo < min_filter_row {
-                        min_filter_row = lo;
-                    }
-                    if hi > max_filter_row {
-                        max_filter_row = hi;
-                    }
-                }
             }
         }
 
-        let scratch_filter_reset_range = if min_filter_row < max_filter_row {
-            (min_filter_row * COLOR_WIDTH, max_filter_row * COLOR_WIDTH)
-        } else {
-            (0, 0)
-        };
+        // Precompute exact per-column and per-row projection factors matching `get_point_xyz`
+        // (`((col + 0.5 - cx) * f64::from(1.0_f32 / fx))`), eliminating 434k divisions/frame in
+        // batch point-cloud reconstruction while staying bit-identical.
+        let x_recip = f64::from(1.0_f32 / depth.fx);
+        let y_recip = f64::from(1.0_f32 / depth.fy);
+        let center_x = f64::from(depth.cx);
+        let center_y = f64::from(depth.cy);
+        let mut x_factor = vec![0.0_f64; DEPTH_WIDTH].into_boxed_slice();
+        let mut y_factor = vec![0.0_f64; DEPTH_HEIGHT].into_boxed_slice();
+        #[allow(clippy::cast_precision_loss)]
+        for (col, slot) in x_factor.iter_mut().enumerate() {
+            *slot = (col as f64 + 0.5_f64 - center_x) * x_recip;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        for (row, slot) in y_factor.iter_mut().enumerate() {
+            *slot = (row as f64 + 0.5_f64 - center_y) * y_recip;
+        }
 
         Ok(Self {
             depth,
@@ -458,10 +715,10 @@ impl Registration {
             depth_to_color_map_y,
             depth_to_color_map_yi,
             depth_to_color_row_off,
-            scratch_filter_reset_range,
-            scratch_filter_dirty_full: false,
+            x_factor,
+            y_factor,
             scratch_color_depth_map: vec![-1_i32; DEPTH_PIXELS].into_boxed_slice(),
-            scratch_filter_map: vec![f32::INFINITY; BIGDEPTH_PIXELS].into_boxed_slice(),
+            scratch_point_min: vec![f32::INFINITY; SPARSE_POINT_MIN_LEN].into_boxed_slice(),
         })
     }
 
@@ -623,26 +880,6 @@ impl Registration {
             check_buf_len(DEPTH_PIXELS, cdm.len())?;
         }
 
-        let map_c_off_slice = color_depth_map.unwrap_or(&mut self.scratch_color_depth_map);
-        let using_scratch_filter = enable_filter && bigdepth.is_none();
-        let filter_map_slice = if enable_filter {
-            if let Some(bd) = bigdepth.take() {
-                bd.fill(f32::INFINITY);
-                Some(bd)
-            } else {
-                let (lo, hi) = if self.scratch_filter_dirty_full {
-                    self.scratch_filter_dirty_full = false;
-                    (0, BIGDEPTH_PIXELS)
-                } else {
-                    self.scratch_filter_reset_range
-                };
-                self.scratch_filter_map[lo..hi].fill(f32::INFINITY);
-                Some(&mut self.scratch_filter_map[..])
-            }
-        } else {
-            None
-        };
-
         let Ok(rgb_chunks) = <&[[u8; 4]; COLOR_PIXELS]>::try_from(rgb_bgrx.as_chunks::<4>().0)
         else {
             return Err(Freenect2Error::InvalidBufferLength {
@@ -665,12 +902,6 @@ impl Registration {
             });
         };
         let Ok(undist_arr) = <&mut [f32; DEPTH_PIXELS]>::try_from(undistorted) else {
-            return Err(Freenect2Error::InvalidBufferLength {
-                expected: DEPTH_PIXELS,
-                actual: 0,
-            });
-        };
-        let Ok(map_c_off_arr) = <&mut [i32; DEPTH_PIXELS]>::try_from(map_c_off_slice) else {
             return Err(Freenect2Error::InvalidBufferLength {
                 expected: DEPTH_PIXELS,
                 actual: 0,
@@ -701,21 +932,50 @@ impl Registration {
             });
         };
 
-        let mut filter_map_arr = match filter_map_slice {
-            Some(s) => {
-                let Ok(arr) = <&mut [f32; BIGDEPTH_PIXELS]>::try_from(s) else {
-                    return Err(Freenect2Error::InvalidBufferLength {
-                        expected: BIGDEPTH_PIXELS,
-                        actual: 0,
-                    });
-                };
-                Some(arr)
-            }
-            None => None,
+        if !enable_filter {
+            let cdm_arr = match color_depth_map {
+                Some(cdm) => {
+                    let Ok(arr) = <&mut [i32; DEPTH_PIXELS]>::try_from(cdm) else {
+                        return Err(Freenect2Error::InvalidBufferLength {
+                            expected: DEPTH_PIXELS,
+                            actual: 0,
+                        });
+                    };
+                    Some(arr)
+                }
+                None => None,
+            };
+            project_and_write_unfiltered(
+                &self.color,
+                dist_u32,
+                map_x,
+                row_off,
+                depth_arr,
+                rgb_chunks,
+                undist_arr,
+                reg_chunks,
+                cdm_arr,
+            );
+            return Ok(());
+        }
+
+        let map_c_off_slice = color_depth_map.unwrap_or(&mut self.scratch_color_depth_map);
+        let Ok(map_c_off_arr) = <&mut [i32; DEPTH_PIXELS]>::try_from(map_c_off_slice) else {
+            return Err(Freenect2Error::InvalidBufferLength {
+                expected: DEPTH_PIXELS,
+                actual: 0,
+            });
         };
 
-        let dirty_full = if enable_filter {
-            project_depth_to_color::<true>(
+        if let Some(bd) = bigdepth.take() {
+            bd.fill(f32::INFINITY);
+            let Ok(filter_map_arr) = <&mut [f32; BIGDEPTH_PIXELS]>::try_from(bd) else {
+                return Err(Freenect2Error::InvalidBufferLength {
+                    expected: BIGDEPTH_PIXELS,
+                    actual: 0,
+                });
+            };
+            let _ = project_depth_to_color::<1>(
                 &self.color,
                 dist_u32,
                 map_x,
@@ -724,10 +984,29 @@ impl Registration {
                 depth_arr,
                 undist_arr,
                 map_c_off_arr,
-                filter_map_arr.as_deref_mut(),
-            )
+                Some(filter_map_arr),
+                None,
+            );
+            write_registered_pixels(
+                rgb_chunks,
+                undist_arr,
+                map_c_off_arr,
+                Some(&*filter_map_arr),
+                reg_chunks,
+            );
         } else {
-            project_depth_to_color::<false>(
+            // Fast bit-exact sparse `point_min` path for live `bigdepth == None`:
+            // 1 write/pixel into permanently-`+inf` `scratch_point_min`, 5x3 min gather during
+            // RGB lookup, then sparse `+inf` reset of only the ~180k touched slots.
+            let Ok(pmin_arr) =
+                <&mut [f32; SPARSE_POINT_MIN_LEN]>::try_from(&mut self.scratch_point_min[..])
+            else {
+                return Err(Freenect2Error::InvalidBufferLength {
+                    expected: SPARSE_POINT_MIN_LEN,
+                    actual: self.scratch_point_min.len(),
+                });
+            };
+            let _ = project_depth_to_color::<2>(
                 &self.color,
                 dist_u32,
                 map_x,
@@ -737,18 +1016,73 @@ impl Registration {
                 undist_arr,
                 map_c_off_arr,
                 None,
-            )
-        };
-        if using_scratch_filter && dirty_full {
-            self.scratch_filter_dirty_full = true;
+                Some(pmin_arr),
+            );
+            write_registered_pixels_from_sparse(
+                rgb_chunks,
+                undist_arr,
+                map_c_off_arr,
+                &*pmin_arr,
+                reg_chunks,
+            );
+            reset_sparse_point_min(pmin_arr, map_c_off_arr);
         }
-        write_registered_pixels(
-            rgb_chunks,
-            undist_arr,
-            map_c_off_arr,
-            filter_map_arr.as_deref(),
-            reg_chunks,
-        );
+        Ok(())
+    }
+
+    /// Gather `512x424` 4-byte registered color pixels (`BGRX` or `RGBA`) from a `1920x1080`
+    /// 4-byte color frame using an occlusion-masked `color_depth_map` (such as the one produced
+    /// by [`WgpuRegistration::process_tof_and_color_depth_map`](crate::registration_wgpu::WgpuRegistration::process_tof_and_color_depth_map)).
+    ///
+    /// Invalid or occluded entries (`c_off < 0 || c_off >= 1920 * 1080`) write `[0, 0, 0, 0]`.
+    /// Because each pixel is copied verbatim as `[u8; 4]`, this helper works identically for
+    /// `BGRX` and `RGBA` color frames with zero swizzle and zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Freenect2Error::InvalidBufferLength`] if any slice length mismatches.
+    pub fn gather_registered_rgb_from_cdm(
+        color_depth_map: &[i32],
+        rgb_4bpp: &[u8],
+        registered_out: &mut [u8],
+    ) -> Result<(), Freenect2Error> {
+        check_buf_len(DEPTH_PIXELS, color_depth_map.len())?;
+        check_buf_len(COLOR_FRAME_BYTES, rgb_4bpp.len())?;
+        check_buf_len(REGISTERED_FRAME_BYTES, registered_out.len())?;
+
+        let Ok(cdm_arr) = <&[i32; DEPTH_PIXELS]>::try_from(color_depth_map) else {
+            return Err(Freenect2Error::InvalidBufferLength {
+                expected: DEPTH_PIXELS,
+                actual: color_depth_map.len(),
+            });
+        };
+        let Ok(rgb_chunks) = <&[[u8; 4]; COLOR_PIXELS]>::try_from(rgb_4bpp.as_chunks::<4>().0)
+        else {
+            return Err(Freenect2Error::InvalidBufferLength {
+                expected: COLOR_FRAME_BYTES,
+                actual: rgb_4bpp.len(),
+            });
+        };
+        let Ok(reg_chunks) =
+            <&mut [[u8; 4]; DEPTH_PIXELS]>::try_from(registered_out.as_chunks_mut::<4>().0)
+        else {
+            return Err(Freenect2Error::InvalidBufferLength {
+                expected: REGISTERED_FRAME_BYTES,
+                actual: registered_out.len(),
+            });
+        };
+
+        // Single-threaded gather avoids waking worker pool threads 30 times/sec for a ~0.2 ms
+        // memory copy when WGPU handles ToF + CDM.
+        for (dst, &c_off) in reg_chunks.iter_mut().zip(cdm_arr.iter()) {
+            *dst = if let Ok(u) = usize::try_from(c_off)
+                && u < COLOR_PIXELS
+            {
+                rgb_chunks[u]
+            } else {
+                [0, 0, 0, 0]
+            };
+        }
         Ok(())
     }
 
@@ -779,21 +1113,16 @@ impl Registration {
             });
         }
 
-        let x_recip = 1.0_f32 / self.depth.fx;
-        let y_recip = 1.0_f32 / self.depth.fy;
         let depth_val = undistorted[row * DEPTH_WIDTH + col] / 1000.0_f32;
         if depth_val.is_nan() || f64::from(depth_val) <= POINT_XYZ_MIN_DEPTH_M {
             return Ok([f32::NAN, f32::NAN, f32::NAN]);
         }
 
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        let x = ((col as f64 + 0.5_f64 - f64::from(self.depth.cx))
-            * f64::from(x_recip)
-            * f64::from(depth_val)) as f32;
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-        let y = ((row as f64 + 0.5_f64 - f64::from(self.depth.cy))
-            * f64::from(y_recip)
-            * f64::from(depth_val)) as f32;
+        let dz = f64::from(depth_val);
+        #[allow(clippy::cast_possible_truncation)]
+        let x = (self.x_factor[col] * dz) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let y = (self.y_factor[row] * dz) as f32;
         Ok([x, y, depth_val])
     }
 
@@ -828,6 +1157,145 @@ impl Registration {
             registered_bgrx[base + 3],
         ];
         Ok((xyz, bgrx))
+    }
+
+    /// Vectorized full-frame 3D point-cloud reconstruction into caller-provided `points_out`
+    /// (`512 * 424` `[x, y, z]` points in meters) with zero heap allocations.
+    ///
+    /// Produces bit-identical results to calling [`Self::get_point_xyz`] on every `(row, col)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Freenect2Error::InvalidBufferLength`] if either slice length is not `512 * 424`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn get_points_xyz_into(
+        &self,
+        undistorted: &[f32],
+        points_out: &mut [[f32; 3]],
+    ) -> Result<(), Freenect2Error> {
+        struct PointsXyzTask<'a> {
+            x_fac: &'a [f64],
+            y_fac: &'a [f64],
+            undistorted: &'a [f32],
+            points_out: &'a mut [[f32; 3]],
+        }
+
+        impl pulp::WithSimd for PointsXyzTask<'_> {
+            type Output = ();
+
+            #[inline(always)]
+            #[allow(clippy::inline_always, clippy::cast_possible_truncation)]
+            fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+                for (&yf, (u_row, p_row)) in self.y_fac.iter().zip(
+                    self.undistorted
+                        .chunks_exact(DEPTH_WIDTH)
+                        .zip(self.points_out.chunks_exact_mut(DEPTH_WIDTH)),
+                ) {
+                    for ((&xf, &raw_d), dst) in
+                        self.x_fac.iter().zip(u_row.iter()).zip(p_row.iter_mut())
+                    {
+                        let depth_val = raw_d / 1000.0_f32;
+                        let dz = f64::from(depth_val);
+                        if dz > POINT_XYZ_MIN_DEPTH_M {
+                            *dst = [(xf * dz) as f32, (yf * dz) as f32, depth_val];
+                        } else {
+                            *dst = [f32::NAN, f32::NAN, f32::NAN];
+                        }
+                    }
+                }
+            }
+        }
+
+        check_buf_len(DEPTH_PIXELS, undistorted.len())?;
+        check_buf_len(DEPTH_PIXELS, points_out.len())?;
+
+        pulp::Arch::new().dispatch(PointsXyzTask {
+            x_fac: &self.x_factor[..DEPTH_WIDTH],
+            y_fac: &self.y_factor[..DEPTH_HEIGHT],
+            undistorted,
+            points_out,
+        });
+        Ok(())
+    }
+
+    /// Vectorized full-frame 3D RGB-D point-cloud reconstruction into caller-provided `points_out`
+    /// (`512 * 424` `[x, y, z]` meters) and `colors_out` (`512 * 424` `[u8; 4]` `BGRX`/`RGBA`)
+    /// with zero heap allocations.
+    ///
+    /// Produces bit-identical results to calling [`Self::get_point_xyz_rgb`] on every `(row, col)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Freenect2Error::InvalidBufferLength`] if any slice length mismatches.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn get_points_xyz_rgb_into(
+        &self,
+        undistorted: &[f32],
+        registered_bgrx: &[u8],
+        points_out: &mut [[f32; 3]],
+        colors_out: &mut [[u8; 4]],
+    ) -> Result<(), Freenect2Error> {
+        struct PointsXyzRgbTask<'a> {
+            x_fac: &'a [f64],
+            y_fac: &'a [f64],
+            undistorted: &'a [f32],
+            reg_chunks: &'a [[u8; 4]],
+            points_out: &'a mut [[f32; 3]],
+            colors_out: &'a mut [[u8; 4]],
+        }
+
+        impl pulp::WithSimd for PointsXyzRgbTask<'_> {
+            type Output = ();
+
+            #[inline(always)]
+            #[allow(clippy::inline_always, clippy::cast_possible_truncation)]
+            fn with_simd<Simd: pulp::Simd>(self, _simd: Simd) {
+                for (&yf, ((u_row, r_row), (p_row, c_row))) in self.y_fac.iter().zip(
+                    self.undistorted
+                        .chunks_exact(DEPTH_WIDTH)
+                        .zip(self.reg_chunks.chunks_exact(DEPTH_WIDTH))
+                        .zip(
+                            self.points_out
+                                .chunks_exact_mut(DEPTH_WIDTH)
+                                .zip(self.colors_out.chunks_exact_mut(DEPTH_WIDTH)),
+                        ),
+                ) {
+                    for (((&xf, &raw_d), &px_c), (dst_p, dst_c)) in self
+                        .x_fac
+                        .iter()
+                        .zip(u_row.iter())
+                        .zip(r_row.iter())
+                        .zip(p_row.iter_mut().zip(c_row.iter_mut()))
+                    {
+                        let depth_val = raw_d / 1000.0_f32;
+                        let dz = f64::from(depth_val);
+                        if dz > POINT_XYZ_MIN_DEPTH_M {
+                            *dst_p = [(xf * dz) as f32, (yf * dz) as f32, depth_val];
+                            *dst_c = px_c;
+                        } else {
+                            *dst_p = [f32::NAN, f32::NAN, f32::NAN];
+                            *dst_c = [0, 0, 0, 0];
+                        }
+                    }
+                }
+            }
+        }
+
+        check_buf_len(DEPTH_PIXELS, undistorted.len())?;
+        check_buf_len(REGISTERED_FRAME_BYTES, registered_bgrx.len())?;
+        check_buf_len(DEPTH_PIXELS, points_out.len())?;
+        check_buf_len(DEPTH_PIXELS, colors_out.len())?;
+
+        let (reg_chunks, _) = registered_bgrx.as_chunks::<4>();
+        pulp::Arch::new().dispatch(PointsXyzRgbTask {
+            x_fac: &self.x_factor[..DEPTH_WIDTH],
+            y_fac: &self.y_factor[..DEPTH_HEIGHT],
+            undistorted,
+            reg_chunks,
+            points_out,
+            colors_out,
+        });
+        Ok(())
     }
 }
 
@@ -1093,15 +1561,11 @@ mod tests {
         Ok(())
     }
 
-    fn assert_wraparound_resets_scratch(
-        rgb: &[u8],
-        color: ColorCameraParams,
-        expect_past_hi: bool,
-    ) -> TestResult {
+    fn assert_wraparound_resets_scratch(rgb: &[u8], color: ColorCameraParams) -> TestResult {
         let mut reg = Registration::new(sample_ir(), color)?;
-        let (lo, hi) = reg.scratch_filter_reset_range;
-        assert!(lo > 0 && hi < BIGDEPTH_PIXELS);
 
+        // Frame 1: extreme wraparound depth (`0.075`) writes sparse `point_min` outside normal
+        // `cy` bounds and must fully restore every touched slot to `+inf` before returning.
         let depth_wrap_1 = vec![0.075_f32; DEPTH_PIXELS];
         let mut undist = vec![0.0_f32; DEPTH_PIXELS];
         let mut reg_out = vec![0_u8; REGISTERED_FRAME_BYTES];
@@ -1114,14 +1578,14 @@ mod tests {
             None,
             None,
         )?;
-        assert!(reg.scratch_filter_dirty_full);
-        if expect_past_hi {
-            assert!(reg.scratch_filter_map[hi..].iter().any(|v| v.is_finite()));
-        } else {
-            assert!(reg.scratch_filter_map[..lo].iter().any(|v| v.is_finite()));
-        }
+        assert!(
+            reg.scratch_point_min
+                .iter()
+                .all(|v| v.is_infinite() && v.is_sign_positive()),
+            "sparse point_min must be restored to +inf after apply()"
+        );
 
-        // An intervening `bigdepth = Some(...)` call must NOT clear `scratch_filter_dirty_full`.
+        // Intervening `bigdepth = Some(...)` call.
         let depth_mid = vec![1500.0_f32; DEPTH_PIXELS];
         let mut bd_mid = vec![0.0_f32; BIGDEPTH_PIXELS];
         reg.apply(
@@ -1133,10 +1597,9 @@ mod tests {
             Some(&mut bd_mid),
             None,
         )?;
-        assert!(reg.scratch_filter_dirty_full);
 
         // Frame 2: larger wrapping depth (`0.080`) with `bigdepth = None` must match `bigdepth = Some`
-        // byte-for-byte (no stale `0.075` occlusion left outside `[lo..hi]`).
+        // byte-for-byte (no stale `0.075` occlusion left anywhere in `scratch_point_min`).
         let depth_wrap_2 = vec![0.080_f32; DEPTH_PIXELS];
         let mut undist_scratch = vec![0.0_f32; DEPTH_PIXELS];
         let mut reg_scratch = vec![0_u8; REGISTERED_FRAME_BYTES];
@@ -1164,8 +1627,13 @@ mod tests {
         )?;
         assert_eq!(reg_scratch, reg_explicit);
         assert!(reg_scratch.iter().any(|&b| b != 0));
+        assert!(
+            reg.scratch_point_min
+                .iter()
+                .all(|v| v.is_infinite() && v.is_sign_positive())
+        );
 
-        // Frame 3: normal depth resets full scratch once more and clears `scratch_filter_dirty_full`.
+        // Frame 3: normal depth also leaves `scratch_point_min` completely clean.
         reg.apply(
             rgb,
             &depth_mid,
@@ -1175,9 +1643,11 @@ mod tests {
             None,
             None,
         )?;
-        assert!(!reg.scratch_filter_dirty_full);
-        assert!(reg.scratch_filter_map[..lo].iter().all(|v| v.is_infinite()));
-        assert!(reg.scratch_filter_map[hi..].iter().all(|v| v.is_infinite()));
+        assert!(
+            reg.scratch_point_min
+                .iter()
+                .all(|v| v.is_infinite() && v.is_sign_positive())
+        );
         Ok(())
     }
 
@@ -1191,15 +1661,80 @@ mod tests {
             px[3] = 255;
         }
 
-        // Narrower vertical projection (`my_x0y1 = 0.25`) leaves both `[0..lo)` and
-        // `[hi..BIGDEPTH_PIXELS)` strictly outside `scratch_filter_reset_range`.
         let mut narrow_color = sample_color();
         narrow_color.my_x0y1 = 0.25;
-        assert_wraparound_resets_scratch(&rgb, narrow_color, true)?;
+        assert_wraparound_resets_scratch(&rgb, narrow_color)?;
 
         let mut neg_color = narrow_color;
         neg_color.shift_m = -neg_color.shift_m;
-        assert_wraparound_resets_scratch(&rgb, neg_color, false)?;
+        assert_wraparound_resets_scratch(&rgb, neg_color)?;
+        Ok(())
+    }
+
+    #[test]
+    fn registration_batch_point_cloud_and_cdm_gather_match_scalar_bit_exact() -> TestResult {
+        let mut reg = Registration::new(sample_ir(), sample_color())?;
+        let mut rgb = vec![0_u8; COLOR_FRAME_BYTES];
+        for (idx, px) in rgb.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = u8::try_from((idx * 5 + 3) & 0xFF)?;
+            px[1] = u8::try_from((idx * 11 + 7) & 0xFF)?;
+            px[2] = u8::try_from((idx * 13 + 1) & 0xFF)?;
+            px[3] = 255;
+        }
+        let mut depth = vec![0.0_f32; DEPTH_PIXELS];
+        for y in 0..DEPTH_HEIGHT {
+            for x in 0..DEPTH_WIDTH {
+                let idx = y * DEPTH_WIDTH + x;
+                depth[idx] = if (x + y) % 13 == 0 {
+                    0.0
+                } else if (x + y) % 29 == 0 {
+                    f32::NAN
+                } else if (120..220).contains(&x) && (100..220).contains(&y) {
+                    950.0 + f32::from(u8::try_from(x % 31).unwrap_or(0))
+                } else {
+                    2400.0 + f32::from(u8::try_from(y % 47).unwrap_or(0)) * 2.0
+                };
+            }
+        }
+        let mut undist = vec![0.0_f32; DEPTH_PIXELS];
+        let mut reg_bgrx = vec![0_u8; REGISTERED_FRAME_BYTES];
+        let mut cdm = vec![-1_i32; DEPTH_PIXELS];
+        reg.apply(
+            &rgb,
+            &depth,
+            &mut undist,
+            &mut reg_bgrx,
+            false,
+            None,
+            Some(&mut cdm),
+        )?;
+
+        let mut gathered = vec![0_u8; REGISTERED_FRAME_BYTES];
+        Registration::gather_registered_rgb_from_cdm(&cdm, &rgb, &mut gathered)?;
+        assert_eq!(gathered, reg_bgrx);
+
+        let mut pts = vec![[0.0_f32; 3]; DEPTH_PIXELS];
+        let mut cols = vec![[0_u8; 4]; DEPTH_PIXELS];
+        reg.get_points_xyz_into(&undist, &mut pts)?;
+        let mut pts_rgb = vec![[0.0_f32; 3]; DEPTH_PIXELS];
+        reg.get_points_xyz_rgb_into(&undist, &reg_bgrx, &mut pts_rgb, &mut cols)?;
+
+        for row in (0..DEPTH_HEIGHT).step_by(7) {
+            for col in (0..DEPTH_WIDTH).step_by(11) {
+                let idx = row * DEPTH_WIDTH + col;
+                let (s_xyz, s_col) = reg.get_point_xyz_rgb(&undist, &reg_bgrx, row, col)?;
+                assert_eq!(cols[idx], s_col);
+                for k in 0..3 {
+                    if s_xyz[k].is_nan() {
+                        assert!(pts[idx][k].is_nan());
+                        assert!(pts_rgb[idx][k].is_nan());
+                    } else {
+                        assert_eq!(pts[idx][k].to_bits(), s_xyz[k].to_bits());
+                        assert_eq!(pts_rgb[idx][k].to_bits(), s_xyz[k].to_bits());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

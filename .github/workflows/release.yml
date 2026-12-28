@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.2.0; defaults to v<workspace version>)"
+        required: false
+        default: ""
+      publish_crates:
+        description: "Also publish all workspace crates to crates.io (requires CARGO_REGISTRY_TOKEN secret)"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  release-ffi-and-github:
+    name: Build Linux FFI Tarball & GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws_version="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          if [ -z "${ws_version}" ]; then
+            echo "::error::Failed to parse [workspace.package] version from Cargo.toml"
+            exit 1
+          fi
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="v${ws_version}"
+          fi
+
+          expected_tag="v${ws_version}"
+          if [ "${tag}" != "${expected_tag}" ]; then
+            echo "::error::Release tag '${tag}' does not match Cargo.toml version '${ws_version}' (expected '${expected_tag}')"
+            exit 1
+          fi
+
+          cmake_version="$(awk '/VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' crates/openkinect-ffi/CMakeLists.txt)"
+          if [ "${cmake_version}" != "${ws_version}" ]; then
+            echo "::error::CMakeLists.txt VERSION '${cmake_version}' does not match Cargo.toml '${ws_version}'"
+            exit 1
+          fi
+
+          if ! grep -q "^## \[${ws_version}\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md is missing a '## [${ws_version}]' section"
+            exit 1
+          fi
+
+          echo "version=${ws_version}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.meta.outputs.version }}"
+          awk -v ver="${version}" '
+            $0 ~ "^## \\[" ver "\\]" { in_section=1; print; next }
+            in_section && /^## \[/ { exit }
+            in_section { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "::error::Extracted release notes for ${version} are empty"
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev libturbojpeg0-dev pkg-config cmake
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and verify openkinect-ffi (shared + static + CTest + pkg-config)
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p openkinect-ffi
+          cmake -S crates/openkinect-ffi -B build-ffi \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DOPENKINECT_FFI_RELEASE=ON \
+            -DOPENKINECT_FFI_BUILD_TESTS=ON
+          cmake --build build-ffi --parallel
+          ctest --test-dir build-ffi --output-on-failure
+          pkg-config --validate build-ffi/openkinect-ffi.pc
+          pc_ver="$(pkg-config --modversion build-ffi/openkinect-ffi.pc)"
+          if [ "${pc_ver}" != "${{ steps.meta.outputs.version }}" ]; then
+            echo "::error::openkinect-ffi.pc version '${pc_ver}' != '${{ steps.meta.outputs.version }}'"
+            exit 1
+          fi
+
+      - name: Package Linux x86_64 FFI tarball and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          pkg_name="openkinect-ffi-${tag}-linux-x86_64"
+          stage="dist/${pkg_name}"
+          mkdir -p "${stage}/include" "${stage}/lib/pkgconfig"
+
+          cp crates/openkinect-ffi/include/openkinect.h "${stage}/include/"
+          cp crates/openkinect-ffi/include/openkinect.hpp "${stage}/include/"
+          cp target/release/libopenkinect_ffi.so "${stage}/lib/"
+          cp target/release/libopenkinect_ffi.a "${stage}/lib/"
+          cp build-ffi/openkinect-ffi.pc "${stage}/lib/pkgconfig/"
+          cp crates/openkinect-ffi/CMakeLists.txt "${stage}/"
+          cp crates/openkinect-ffi/openkinect-ffi.pc.in "${stage}/"
+          cp LICENSE NOTICE README.md "${stage}/"
+
+          tar -C dist -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+          (cd dist && sha256sum "${pkg_name}.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          pkg_name="openkinect-ffi-${tag}-linux-x86_64"
+          tarball="dist/${pkg_name}.tar.gz"
+          sums="dist/SHA256SUMS.txt"
+
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; uploading assets and syncing notes"
+            gh release upload "${tag}" "${tarball}" "${sums}" --clobber
+            gh release edit "${tag}" --title "openkinect-rs ${tag}" --notes-file release-notes.md
+          else
+            gh release create "${tag}" "${tarball}" "${sums}" \
+              --title "openkinect-rs ${tag}" \
+              --notes-file release-notes.md
+          fi
+
+  publish-crates:
+    name: Publish Workspace Crates to crates.io
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_crates == true
+    needs: release-ffi-and-github
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libusb development headers
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Publish all workspace crates to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not configured"
+            exit 1
+          fi
+          cargo publish --workspace --locked

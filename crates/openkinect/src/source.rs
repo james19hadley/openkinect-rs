@@ -30,7 +30,7 @@ pub struct DiscoveredDevice {
     pub product_id: Option<u16>,
 }
 
-/// Unified object-safe hardware and offline depth-sensor interface.
+/// Unified object-safe hardware/offline source interface for `Caldera`.
 ///
 /// Implementations borrow internal pre-allocated frame buffers cleanly into registered callbacks
 /// without per-frame heap allocations or extra pixel copies on the facade boundary.
@@ -70,6 +70,9 @@ pub trait DepthSource: Send {
     /// Pump pending driver events (`freenect` synchronous USB iso pump; disconnect check on `freenect2`;
     /// emits queued frames on [`MockDepthSource`]).
     ///
+    /// Pass `Some(Duration::ZERO)` for a non-blocking poll, `Some(dur)` to wait up to `dur`, or
+    /// `None` for the driver's default bounded blocking wait.
+    ///
     /// # Errors
     ///
     /// Returns [`OpenKinectError`] on USB disconnect or transport error.
@@ -95,7 +98,7 @@ pub trait DepthSource: Send {
 /// Depth storage backing a single queued frame in [`MockDepthSource`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockDepthBuffer {
-    /// `u16` millimeter buffer (e.g., Kinect v1 or offline recordings).
+    /// `u16` millimeter buffer (e.g., Kinect v1 or `KINT` `.cdump` recordings).
     U16(Vec<u16>),
     /// `f32` millimeter buffer (e.g., Kinect v2 `ToF` output).
     F32(Vec<f32>),
@@ -117,6 +120,8 @@ pub enum MockColorBuffer {
     Rgb24(Vec<u8>),
     /// Tightly packed `BGRX32`.
     Bgrx32(Vec<u8>),
+    /// Tightly packed `RGBA8`.
+    Rgba8(Vec<u8>),
 }
 
 /// Pre-recorded or synthetic frame pushed into [`MockDepthSource`].
@@ -160,7 +165,9 @@ impl MockBufferPool {
         }
         if let Some((_, color)) = frame.color {
             match color {
-                MockColorBuffer::Rgb24(v) | MockColorBuffer::Bgrx32(v) => {
+                MockColorBuffer::Rgb24(v)
+                | MockColorBuffer::Bgrx32(v)
+                | MockColorBuffer::Rgba8(v) => {
                     push_recycled(&mut self.color_u8, v);
                 }
             }
@@ -202,9 +209,9 @@ fn copy_into_recycled<T: Copy>(pool: &mut Vec<Vec<T>>, src: &[T]) -> Vec<T> {
     buf
 }
 
-/// Offline / test [`DepthSource`] replaying pre-loaded or synthetic frames (recorded or procedural
-/// depth) with zero per-frame allocations during emission and bounded buffer recycling across
-/// streaming push/poll loops.
+/// Offline / test [`DepthSource`] replaying pre-loaded or synthetic frames (`KINT` `.cdump` or
+/// procedural depth) with zero per-frame allocations during emission and bounded buffer recycling
+/// across streaming push/poll loops.
 pub struct MockDepthSource {
     metadata: SensorMetadata,
     streaming: bool,
@@ -314,9 +321,12 @@ impl MockDepthSource {
                 dims,
                 MockColorBuffer::Bgrx32(self.pool.copy_color_u8(bytes)),
             )),
+            Some((dims, ColorPixels::Rgba8(bytes))) => {
+                Some((dims, MockColorBuffer::Rgba8(self.pool.copy_color_u8(bytes))))
+            }
             Some((_, ColorPixels::Raw(_))) => {
                 return Err(OpenKinectError::UnsupportedBackend(
-                    "MockDepthSource requires Rgb24 or Bgrx32 color buffers".into(),
+                    "MockDepthSource requires Rgb24, Bgrx32, or Rgba8 color buffers".into(),
                 ));
             }
         };
@@ -396,6 +406,7 @@ impl DepthSource for MockDepthSource {
             let pixels = match color_buf {
                 MockColorBuffer::Rgb24(v) => ColorPixels::Rgb24(v),
                 MockColorBuffer::Bgrx32(v) => ColorPixels::Bgrx32(v),
+                MockColorBuffer::Rgba8(v) => ColorPixels::Rgba8(v),
             };
             cb(ColorFrame {
                 dimensions: *dims,
@@ -432,6 +443,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn mock_source_recycles_buffers_zero_alloc_and_supports_clearing_callbacks()
     -> Result<(), Box<dyn std::error::Error>> {
         let dims = FrameDimensions::new(8, 6);
@@ -509,11 +521,33 @@ mod tests {
             dims,
             DepthPixels::MillimetersF32(&depth),
             None,
-            Some((dims, ColorPixels::Bgrx32(&bgrx))),
+            Some((dims, ColorPixels::Rgba8(&bgrx))),
             FrameTimestamp::default(),
         )?;
         mock.poll_events(Some(Duration::ZERO))?;
         assert_eq!(*color_count.lock().map_err(|_| "poisoned")?, 6);
+
+        // Verify Rgba8 mock frame delivery preserves format zero-copy.
+        let saw_rgba = Arc::new(Mutex::new(false));
+        let saw_rgba_cb = Arc::clone(&saw_rgba);
+        mock.set_color_callback(Box::new(move |frame| {
+            if let Some(bytes) = frame.pixels.as_rgba8()
+                && bytes.len() == npix * 4
+                && bytes[0] == 42
+                && let Ok(mut flag) = saw_rgba_cb.lock()
+            {
+                *flag = true;
+            }
+        }));
+        mock.push_frame_from_slices(
+            dims,
+            DepthPixels::MillimetersF32(&depth),
+            None,
+            Some((dims, ColorPixels::Rgba8(&bgrx))),
+            FrameTimestamp::default(),
+        )?;
+        mock.poll_events(Some(Duration::ZERO))?;
+        assert!(*saw_rgba.lock().map_err(|_| "poisoned")?);
 
         // Unsupported raw/packed variants return typed errors.
         assert!(matches!(

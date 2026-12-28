@@ -10,6 +10,7 @@
 _Static_assert(sizeof(OkDimensions) == 8u, "OkDimensions size mismatch");
 _Static_assert(sizeof(OkIntrinsics) == 36u, "OkIntrinsics size mismatch");
 _Static_assert(sizeof(OkOptions) == 24u, "OkOptions size mismatch");
+_Static_assert(offsetof(OkOptions, v2_color_format) == 15u, "OkOptions::v2_color_format offset mismatch");
 _Static_assert(offsetof(OkOptions, min_depth_mm) == 16u, "OkOptions::min_depth_mm offset mismatch");
 _Static_assert(sizeof(OkDeviceInfo) == 76u, "OkDeviceInfo size mismatch");
 _Static_assert(sizeof(OkMetadata) == 188u, "OkMetadata size mismatch");
@@ -102,7 +103,28 @@ int main(void) {
     OkOptions opts = ok_options_default();
     CHECK(opts.enable_color == 1u);
     CHECK(opts.depth_compute == OK_DEPTH_COMPUTE_CPU);
+    CHECK(opts.v2_color_format == 0u);
     CHECK(OK_DEPTH_COMPUTE_AUTO == 3u);
+
+    /* Validate OkOptions::v2_color_format parsing (0, BGRX32, RGBA8 valid; others rejected). */
+    const uint8_t valid_v2_fmts[3] = {0u, (uint8_t)OK_COLOR_BGRX32, (uint8_t)OK_COLOR_RGBA8};
+    for (size_t i = 0; i < 3u; ++i) {
+        OkOptions v2_opts = opts;
+        v2_opts.v2_color_format = valid_v2_fmts[i];
+        OkSource* probe_src = NULL;
+        OkStatus st = ok_source_open_by_serial(OK_GENERATION_V2, "NONEXISTENT-C11", &v2_opts, &probe_src);
+        CHECK(st == OK_STATUS_DEVICE_NOT_FOUND || st == OK_STATUS_UNSUPPORTED_BACKEND || st == OK_STATUS_DRIVER);
+        CHECK(probe_src == NULL);
+    }
+    const uint8_t invalid_v2_fmts[3] = {(uint8_t)OK_COLOR_RGB24, (uint8_t)OK_COLOR_RAW, 99u};
+    for (size_t i = 0; i < 3u; ++i) {
+        OkOptions bad_opts = opts;
+        bad_opts.v2_color_format = invalid_v2_fmts[i];
+        OkSource* probe_src = NULL;
+        CHECK(ok_source_open_by_serial(OK_GENERATION_V2, "NONEXISTENT-C11", &bad_opts, &probe_src) ==
+              OK_STATUS_INVALID_ARGUMENT);
+        CHECK(probe_src == NULL);
+    }
 
     uint64_t t0 = ok_host_monotonic_ns();
     uint64_t t1 = ok_host_monotonic_ns();
@@ -238,6 +260,35 @@ int main(void) {
     CHECK(ccap.rgb24[0] == 90u && ccap.rgb24[1] == 80u && ccap.rgb24[2] == 70u);
     CHECK(ccap.rgba8[3] == 255u);
 
+    uint8_t rgba8_in[64];
+    for (size_t i = 0; i < 16u; ++i) {
+        rgba8_in[i * 4u + 0u] = 15u;
+        rgba8_in[i * 4u + 1u] = 25u;
+        rgba8_in[i * 4u + 2u] = 35u;
+        rgba8_in[i * 4u + 3u] = 255u;
+    }
+    CHECK(ok_mock_push_frame_f32(
+              src,
+              4u,
+              4u,
+              depth_f32,
+              16u,
+              ir_f32,
+              16u,
+              OK_COLOR_RGBA8,
+              4u,
+              4u,
+              rgba8_in,
+              64u,
+              999u,
+              1122334455ULL,
+              9u) == OK_STATUS_OK);
+    CHECK(ok_source_poll_events(src, 0) == OK_STATUS_OK);
+    CHECK(ccap.count == 3);
+    CHECK(ccap.last_format == OK_COLOR_RGBA8);
+    CHECK(ccap.rgb24[0] == 15u && ccap.rgb24[1] == 25u && ccap.rgb24[2] == 35u);
+    CHECK(ccap.rgba8[0] == 15u && ccap.rgba8[1] == 25u && ccap.rgba8[2] == 35u && ccap.rgba8[3] == 255u);
+
     /* Validate negative error codes for missing IR and RAW color. */
     OkDepthFrameView no_ir_view;
     memset(&no_ir_view, 0, sizeof(no_ir_view));
@@ -274,8 +325,8 @@ int main(void) {
     CHECK(ok_source_set_color_callback(src, NULL, NULL) == OK_STATUS_OK);
     CHECK(ok_mock_push_depth_u16(src, 4u, 4u, depth_u16, 16u, NULL, 0u, 999u) == OK_STATUS_OK);
     CHECK(ok_source_poll_events(src, 0) == OK_STATUS_OK);
-    CHECK(dcap.count == 2);
-    CHECK(ccap.count == 2);
+    CHECK(dcap.count == 3);
+    CHECK(ccap.count == 3);
 
     /* Failed open/create zeroes out_source. */
     OkSource* bad_src = src;

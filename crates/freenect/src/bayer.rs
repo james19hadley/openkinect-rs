@@ -6,27 +6,57 @@ use crate::error::FreenectError;
 
 #[inline]
 const fn avg_u8(a: u8, b: u8) -> u8 {
-    // Exact floor `(a + b) >> 1`. Widening via `u16` lets LLVM lower contiguous loops directly
-    // to SSE2 `!pavgb(!a, !b)` (3 vector instructions per 16 pixels).
+    // Exact floor `(a + b) >> 1`.
     #[allow(clippy::cast_possible_truncation, clippy::manual_midpoint)]
     {
         ((a as u16 + b as u16) >> 1) as u8
     }
 }
 
-const TILE_PIXELS: usize = 256;
-
-/// Pack 16 interior pixels (8 `(even, odd)` pairs) into 48 RGB24 bytes from L1-resident tile
-/// buffers (`v`, `cur`, `h_cur`, `h_v`, `g_avg`).
+/// Exact ceil `(a + b + 1) >> 1` over `u8`, mapping directly to SSE2 `pavgb` / AVX2 `vpavgb` /
+/// NEON `vrhadd`. Paired with `!` (`!avg_ceil_u8(!a, !b) == floor((a + b) / 2)`), double
+/// inversions cancel across chained vertical/horizontal averages while staying bit-exact.
 #[inline]
-fn pack_rgb_16px<const ODD_Y: bool>(
-    cur: &[u8; 18],
-    v: &[u8; 18],
-    h_cur: &[u8; 16],
-    h_v: &[u8; 16],
-    g_avg: &[u8; 16],
+const fn avg_ceil_u8(a: u8, b: u8) -> u8 {
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        ((a as u16 + b as u16 + 1) >> 1) as u8
+    }
+}
+
+/// Demosaic 16 interior pixels (8 `(even, odd)` pairs) directly in SSE2/AVX2/NEON vector
+/// registers with zero stack tile buffers, zero `memset` calls, and compact L1i footprint.
+///
+/// Unpacks each 16-byte input window as 8 `u16` pairs (`lo = even`, `hi = odd`), matching
+/// `uyvy_chunk16_to_rgb24`'s proven 8-lane vector pattern so LLVM emits `movdqu`, `pavgb`/`pavgw`
+/// averages via `!ceil(!a, !b)`, and vectorized `3× movdqu` RGB24 stores with zero stack spills.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn demosaic_chunk16<const ODD_Y: bool>(
+    prev0: &[u8; 16],
+    prev2: &[u8; 16],
+    cur0: &[u8; 16],
+    cur2: &[u8; 16],
+    next0: &[u8; 16],
+    next2: &[u8; 16],
     dst: &mut [u8; 48],
 ) {
+    let mut p0 = [0_u16; 8];
+    let mut p2 = [0_u16; 8];
+    let mut n0 = [0_u16; 8];
+    let mut n2 = [0_u16; 8];
+    let mut c0 = [0_u16; 8];
+    let mut c2 = [0_u16; 8];
+    for k in 0..8 {
+        let j = 2 * k;
+        p0[k] = u16::from_le_bytes([prev0[j], prev0[j + 1]]);
+        p2[k] = u16::from_le_bytes([prev2[j], prev2[j + 1]]);
+        n0[k] = u16::from_le_bytes([next0[j], next0[j + 1]]);
+        n2[k] = u16::from_le_bytes([next2[j], next2[j + 1]]);
+        c0[k] = u16::from_le_bytes([cur0[j], cur0[j + 1]]);
+        c2[k] = u16::from_le_bytes([cur2[j], cur2[j + 1]]);
+    }
+
     let mut r_e = [0_u8; 8];
     let mut g_e = [0_u8; 8];
     let mut b_e = [0_u8; 8];
@@ -36,23 +66,55 @@ fn pack_rgb_16px<const ODD_Y: bool>(
 
     if ODD_Y {
         for k in 0..8 {
-            let b = 2 * k;
-            r_e[k] = h_v[b];
-            g_e[k] = g_avg[b];
-            b_e[k] = cur[b + 1];
-            r_o[k] = v[b + 2];
-            g_o[k] = cur[b + 2];
-            b_o[k] = h_cur[b + 1];
+            let p0e = (p0[k] & 0xFF) as u8;
+            let p0o = (p0[k] >> 8) as u8;
+            let p2e = (p2[k] & 0xFF) as u8;
+            let n0e = (n0[k] & 0xFF) as u8;
+            let n0o = (n0[k] >> 8) as u8;
+            let n2e = (n2[k] & 0xFF) as u8;
+            let c0e = (c0[k] & 0xFF) as u8;
+            let c0o = (c0[k] >> 8) as u8;
+            let c2e = (c2[k] & 0xFF) as u8;
+            let c2o = (c2[k] >> 8) as u8;
+
+            let v_even_l = avg_ceil_u8(!p0e, !n0e);
+            let v_even_r = avg_ceil_u8(!p2e, !n2e);
+            let v_odd_l = avg_ceil_u8(!p0o, !n0o);
+            let h_even = avg_ceil_u8(!c0e, !c2e);
+            let h_odd = avg_ceil_u8(!c0o, !c2o);
+
+            r_e[k] = !avg_ceil_u8(v_even_l, v_even_r);
+            g_e[k] = !avg_ceil_u8(h_even, v_odd_l);
+            b_e[k] = c0o;
+            r_o[k] = !v_even_r;
+            g_o[k] = c2e;
+            b_o[k] = !h_odd;
         }
     } else {
         for k in 0..8 {
-            let b = 2 * k;
-            r_e[k] = h_cur[b];
-            g_e[k] = cur[b + 1];
-            b_e[k] = v[b + 1];
-            r_o[k] = cur[b + 2];
-            g_o[k] = g_avg[b + 1];
-            b_o[k] = h_v[b + 1];
+            let p0o = (p0[k] >> 8) as u8;
+            let p2e = (p2[k] & 0xFF) as u8;
+            let p2o = (p2[k] >> 8) as u8;
+            let n0o = (n0[k] >> 8) as u8;
+            let n2e = (n2[k] & 0xFF) as u8;
+            let n2o = (n2[k] >> 8) as u8;
+            let c0e = (c0[k] & 0xFF) as u8;
+            let c0o = (c0[k] >> 8) as u8;
+            let c2e = (c2[k] & 0xFF) as u8;
+            let c2o = (c2[k] >> 8) as u8;
+
+            let v_odd_l = avg_ceil_u8(!p0o, !n0o);
+            let v_odd_r = avg_ceil_u8(!p2o, !n2o);
+            let v_even_r = avg_ceil_u8(!p2e, !n2e);
+            let h_even = avg_ceil_u8(!c0e, !c2e);
+            let h_odd = avg_ceil_u8(!c0o, !c2o);
+
+            r_e[k] = !h_even;
+            g_e[k] = c0o;
+            b_e[k] = !v_odd_l;
+            r_o[k] = c2e;
+            g_o[k] = !avg_ceil_u8(h_odd, v_even_r);
+            b_o[k] = !avg_ceil_u8(v_odd_l, v_odd_r);
         }
     }
 
@@ -66,121 +128,35 @@ fn pack_rgb_16px<const ODD_Y: bool>(
     }
 }
 
-/// Fixed-256-pixel fast path so LLVM eliminates stack zero-initialization, vector epilogues, and
-/// slice length checks across the bulk of `640`-wide and `1280`-wide rows.
-#[inline]
-fn demosaic_tile_256<const ODD_Y: bool>(
-    prev: &[u8; TILE_PIXELS + 2],
-    cur: &[u8; TILE_PIXELS + 2],
-    next: &[u8; TILE_PIXELS + 2],
-    dst: &mut [u8; TILE_PIXELS * 3],
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn demosaic_interior_16<const ODD_Y: bool>(
+    prev0: &[[u8; 16]],
+    prev2: &[[u8; 16]],
+    cur0: &[[u8; 16]],
+    cur2: &[[u8; 16]],
+    next0: &[[u8; 16]],
+    next2: &[[u8; 16]],
+    dst: &mut [[u8; 48]],
 ) {
-    let mut v = [0_u8; TILE_PIXELS + 2];
-    for i in 0..TILE_PIXELS + 2 {
-        v[i] = avg_u8(prev[i], next[i]);
-    }
-
-    let mut h_cur = [0_u8; TILE_PIXELS];
-    for i in 0..TILE_PIXELS {
-        h_cur[i] = avg_u8(cur[i], cur[i + 2]);
-    }
-
-    let mut h_v = [0_u8; TILE_PIXELS];
-    for i in 0..TILE_PIXELS {
-        h_v[i] = avg_u8(v[i], v[i + 2]);
-    }
-
-    let mut g_avg = [0_u8; TILE_PIXELS];
-    for i in 0..TILE_PIXELS {
-        g_avg[i] = avg_u8(h_cur[i], v[i + 1]);
-    }
-
-    let cur_h_chunks = h_cur.as_chunks::<16>().0;
-    let vert_h_chunks = h_v.as_chunks::<16>().0;
-    let g_chunks = g_avg.as_chunks::<16>().0;
-    let dst_chunks = dst.as_chunks_mut::<48>().0;
-    for i in 0..TILE_PIXELS / 16 {
-        let off = i * 16;
-        if let (Ok(cur18), Ok(v18)) = (
-            <&[u8; 18]>::try_from(&cur[off..off + 18]),
-            <&[u8; 18]>::try_from(&v[off..off + 18]),
-        ) {
-            pack_rgb_16px::<ODD_Y>(
-                cur18,
-                v18,
-                &cur_h_chunks[i],
-                &vert_h_chunks[i],
-                &g_chunks[i],
-                &mut dst_chunks[i],
-            );
-        }
-    }
-}
-
-/// Demosaic `len` interior pixels (`len` must be a non-zero multiple of 16, `<= TILE_PIXELS`)
-/// starting at an even column `x >= 2`, computing all four neighbor averages in contiguous
-/// 16-byte SSE2 vector loops over L1-resident stack buffers before packing RGB24.
-#[inline]
-fn demosaic_tile<const ODD_Y: bool>(
-    prev: &[u8],
-    cur: &[u8],
-    next: &[u8],
-    dst: &mut [u8],
-    len: usize,
-) {
-    let mut v = [0_u8; TILE_PIXELS + 2];
-    let mut h_cur = [0_u8; TILE_PIXELS];
-    let mut h_v = [0_u8; TILE_PIXELS];
-    let mut g_avg = [0_u8; TILE_PIXELS];
-
-    let v_slice = &mut v[..len + 2];
-    let prev_s = &prev[..len + 2];
-    let next_s = &next[..len + 2];
-    for ((dst_v, &p), &n) in v_slice.iter_mut().zip(prev_s.iter()).zip(next_s.iter()) {
-        *dst_v = avg_u8(p, n);
-    }
-
-    let cur_l = &cur[..len];
-    let cur_r = &cur[2..len + 2];
-    for ((dst_h, &cl), &cr) in h_cur[..len].iter_mut().zip(cur_l.iter()).zip(cur_r.iter()) {
-        *dst_h = avg_u8(cl, cr);
-    }
-
-    let v_l = &v_slice[..len];
-    let v_r = &v_slice[2..len + 2];
-    for ((dst_hv, &vl), &vr) in h_v[..len].iter_mut().zip(v_l.iter()).zip(v_r.iter()) {
-        *dst_hv = avg_u8(vl, vr);
-    }
-
-    let v_m = &v_slice[1..=len];
-    for ((dst_g, &hc), &vm) in g_avg[..len]
-        .iter_mut()
-        .zip(h_cur[..len].iter())
-        .zip(v_m.iter())
-    {
-        *dst_g = avg_u8(hc, vm);
-    }
-
-    let n16 = len / 16;
-    let cur_h_chunks = h_cur[..len].as_chunks::<16>().0;
-    let vert_h_chunks = h_v[..len].as_chunks::<16>().0;
-    let g_chunks = g_avg[..len].as_chunks::<16>().0;
-    let dst_chunks = dst[..n16 * 48].as_chunks_mut::<48>().0;
-    for i in 0..n16 {
-        let off = i * 16;
-        if let (Ok(cur18), Ok(v18)) = (
-            <&[u8; 18]>::try_from(&cur[off..off + 18]),
-            <&[u8; 18]>::try_from(&v_slice[off..off + 18]),
-        ) {
-            pack_rgb_16px::<ODD_Y>(
-                cur18,
-                v18,
-                &cur_h_chunks[i],
-                &vert_h_chunks[i],
-                &g_chunks[i],
-                &mut dst_chunks[i],
-            );
-        }
+    let n = dst
+        .len()
+        .min(prev0.len())
+        .min(prev2.len())
+        .min(cur0.len())
+        .min(cur2.len())
+        .min(next0.len())
+        .min(next2.len());
+    for i in 0..n {
+        demosaic_chunk16::<ODD_Y>(
+            &prev0[i],
+            &prev2[i],
+            &cur0[i],
+            &cur2[i],
+            &next0[i],
+            &next2[i],
+            &mut dst[i],
+        );
     }
 }
 
@@ -192,6 +168,12 @@ fn demosaic_bayer_row<const ODD_Y: bool>(
     dst_row: &mut [u8],
 ) {
     let width = cur_row.len();
+    if prev_row.len() < width || next_row.len() < width || dst_row.len() < width * 3 {
+        return;
+    }
+    let prev_row = &prev_row[..width];
+    let next_row = &next_row[..width];
+    let dst_row = &mut dst_row[..width * 3];
 
     // Left border column `x = 0` mirrors `cur[1]` and `v_avg(1)`.
     write_bayer_pixel(
@@ -222,27 +204,18 @@ fn demosaic_bayer_row<const ODD_Y: bool>(
     }
 
     let safe_limit = (width - 1) & !1;
-    while x + TILE_PIXELS <= safe_limit {
-        if let (Ok(p), Ok(c), Ok(n), Ok(d)) = (
-            <&[u8; TILE_PIXELS + 2]>::try_from(&prev_row[(x - 1)..=(x + TILE_PIXELS)]),
-            <&[u8; TILE_PIXELS + 2]>::try_from(&cur_row[(x - 1)..=(x + TILE_PIXELS)]),
-            <&[u8; TILE_PIXELS + 2]>::try_from(&next_row[(x - 1)..=(x + TILE_PIXELS)]),
-            <&mut [u8; TILE_PIXELS * 3]>::try_from(&mut dst_row[x * 3..(x + TILE_PIXELS) * 3]),
-        ) {
-            demosaic_tile_256::<ODD_Y>(p, c, n, d);
-        }
-        x += TILE_PIXELS;
-    }
-    if x + 16 <= safe_limit {
-        let len = (safe_limit - x) & !15;
-        demosaic_tile::<ODD_Y>(
-            &prev_row[(x - 1)..=(x + len)],
-            &cur_row[(x - 1)..=(x + len)],
-            &next_row[(x - 1)..=(x + len)],
-            &mut dst_row[x * 3..(x + len) * 3],
-            len,
-        );
-        x += len;
+    let bulk_chunks = safe_limit.saturating_sub(x) / 16;
+    if bulk_chunks > 0 {
+        let bulk_px = bulk_chunks * 16;
+        let p0 = prev_row[x - 1..x - 1 + bulk_px].as_chunks::<16>().0;
+        let p2 = prev_row[x + 1..x + 1 + bulk_px].as_chunks::<16>().0;
+        let c0 = cur_row[x - 1..x - 1 + bulk_px].as_chunks::<16>().0;
+        let c2 = cur_row[x + 1..x + 1 + bulk_px].as_chunks::<16>().0;
+        let n0 = next_row[x - 1..x - 1 + bulk_px].as_chunks::<16>().0;
+        let n2 = next_row[x + 1..x + 1 + bulk_px].as_chunks::<16>().0;
+        let dst_chunks = dst_row[x * 3..(x + bulk_px) * 3].as_chunks_mut::<48>().0;
+        demosaic_interior_16::<ODD_Y>(p0, p2, c0, c2, n0, n2, dst_chunks);
+        x += bulk_px;
     }
 
     while x < width - 1 {

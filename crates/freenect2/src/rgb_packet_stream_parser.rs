@@ -226,6 +226,9 @@ pub struct RgbPacketStreamParser {
     len: usize,
     last_emitted_sequence: Option<u32>,
     stats: RgbPacketStats,
+    skipping_frame: bool,
+    skip_tail: [u8; RGB_PACKET_FOOTER_SIZE],
+    skip_tail_len: usize,
 }
 
 impl RgbPacketStreamParser {
@@ -237,6 +240,9 @@ impl RgbPacketStreamParser {
             len: 0,
             last_emitted_sequence: None,
             stats: RgbPacketStats::default(),
+            skipping_frame: false,
+            skip_tail: [0_u8; RGB_PACKET_FOOTER_SIZE],
+            skip_tail_len: 0,
         }
     }
 
@@ -245,6 +251,8 @@ impl RgbPacketStreamParser {
         self.len = 0;
         self.last_emitted_sequence = None;
         self.stats = RgbPacketStats::default();
+        self.skipping_frame = false;
+        self.skip_tail_len = 0;
     }
 
     /// Current buffered byte length (`0..=2_097_152`).
@@ -277,7 +285,35 @@ impl RgbPacketStreamParser {
     ) {
         self.feed_inner(
             chunk,
+            true,
             || ready,
+            |sequence, timestamp, exposure, gain, gamma, jpeg_start, jpeg_end, buf| {
+                on_packet(RgbStreamPacket {
+                    sequence,
+                    timestamp,
+                    exposure,
+                    gain,
+                    gamma,
+                    jpeg: &buf[jpeg_start..jpeg_end],
+                });
+            },
+        );
+    }
+
+    /// Feed one USB bulk transfer chunk, skipping full-frame copies when `has_consumer` is `false`
+    /// while preserving frame-boundary synchronization via the 56-byte trailing footer.
+    ///
+    /// Zero heap allocations.
+    pub fn feed_if_active(
+        &mut self,
+        chunk: &[u8],
+        has_consumer: bool,
+        mut on_packet: impl FnMut(RgbStreamPacket<'_>),
+    ) {
+        self.feed_inner(
+            chunk,
+            has_consumer,
+            || has_consumer,
             |sequence, timestamp, exposure, gain, gamma, jpeg_start, jpeg_end, buf| {
                 on_packet(RgbStreamPacket {
                     sequence,
@@ -294,17 +330,23 @@ impl RgbPacketStreamParser {
     /// Feed one USB bulk transfer chunk with lazy readiness evaluation and `O(1)` mutable access
     /// to the `2 MiB` reassembly buffer so live workers can swap buffers with zero JPEG copy.
     ///
+    /// When `has_consumer` is `false`, bulk payload bytes are not copied into the `2 MiB` buffer;
+    /// only the trailing 56-byte footer window is inspected to remain synchronized to frame
+    /// boundaries.
+    ///
     /// If `on_packet` swaps `pkt.buf`, the replacement slice MUST have length
     /// [`RGB_STREAM_BUFFER_CAPACITY`].
     #[cfg(any(feature = "rusb", feature = "nusb"))]
     pub(crate) fn feed_with_ready_swap(
         &mut self,
         chunk: &[u8],
+        has_consumer: bool,
         is_ready: impl FnMut() -> bool,
         mut on_packet: impl FnMut(RgbSwapPacket<'_>),
     ) {
         self.feed_inner(
             chunk,
+            has_consumer,
             is_ready,
             |sequence, timestamp, exposure, gain, gamma, jpeg_start, jpeg_end, buf| {
                 on_packet(RgbSwapPacket {
@@ -320,14 +362,87 @@ impl RgbPacketStreamParser {
         );
     }
 
+    const fn reset_skip_state(&mut self) {
+        self.len = 0;
+        self.skipping_frame = false;
+        self.skip_tail_len = 0;
+    }
+
+    fn feed_skip_chunk(&mut self, chunk: &[u8]) {
+        let Some(new_len) = self.len.checked_add(chunk.len()) else {
+            self.reset_skip_state();
+            self.stats.overflow_resets += 1;
+            return;
+        };
+        if new_len > self.buf.len() {
+            self.reset_skip_state();
+            self.stats.overflow_resets += 1;
+            return;
+        }
+        self.len = new_len;
+
+        let ftr_opt: Option<&[u8]> = if chunk.len() >= RGB_PACKET_FOOTER_SIZE {
+            Some(&chunk[chunk.len() - RGB_PACKET_FOOTER_SIZE..])
+        } else {
+            let keep = self.skip_tail_len.min(RGB_PACKET_FOOTER_SIZE - chunk.len());
+            let src_start = self.skip_tail_len - keep;
+            self.skip_tail.copy_within(src_start..self.skip_tail_len, 0);
+            self.skip_tail[keep..keep + chunk.len()].copy_from_slice(chunk);
+            self.skip_tail_len = keep + chunk.len();
+            (self.skip_tail_len == RGB_PACKET_FOOTER_SIZE).then_some(&self.skip_tail[..])
+        };
+
+        let footer_match = if self.len > RGB_PACKET_MIN_TOTAL_SIZE {
+            ftr_opt.and_then(|ftr| {
+                if ftr[0..4] == RGB_PACKET_MAGIC_9999.to_le_bytes()
+                    && ftr[32..36] == RGB_PACKET_MAGIC_BBBB.to_le_bytes()
+                {
+                    Some(u32::from_le_bytes([ftr[36], ftr[37], ftr[38], ftr[39]]))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        if let Some(ftr_packet_size) = footer_match {
+            if self.len == ftr_packet_size as usize {
+                self.stats.skipped_not_ready += 1;
+            } else {
+                self.stats.header_mismatch_resets += 1;
+            }
+            self.reset_skip_state();
+            return;
+        }
+
+        if chunk.len() >= RGB_PACKET_FOOTER_SIZE {
+            self.skip_tail
+                .copy_from_slice(&chunk[chunk.len() - RGB_PACKET_FOOTER_SIZE..]);
+            self.skip_tail_len = RGB_PACKET_FOOTER_SIZE;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn feed_inner(
         &mut self,
         chunk: &[u8],
+        has_consumer: bool,
         mut is_ready: impl FnMut() -> bool,
         mut on_packet: impl FnMut(u32, u32, f32, f32, f32, usize, usize, &mut Box<[u8]>),
     ) {
         if chunk.is_empty() {
+            return;
+        }
+
+        if !self.skipping_frame && !has_consumer {
+            let keep = self.len.min(RGB_PACKET_FOOTER_SIZE);
+            self.skip_tail[..keep].copy_from_slice(&self.buf[self.len - keep..self.len]);
+            self.skip_tail_len = keep;
+            self.skipping_frame = true;
+        }
+        if self.skipping_frame {
+            self.feed_skip_chunk(chunk);
             return;
         }
 
@@ -606,6 +721,7 @@ mod tests {
             let mut swapped_range = 0..0;
             parser.feed_with_ready_swap(
                 &p_zero,
+                true,
                 || true,
                 |pkt| {
                     seqs.push(pkt.sequence);
@@ -622,6 +738,71 @@ mod tests {
         assert_eq!(seqs, vec![u32::MAX, 0]);
         assert_eq!(parser.stats().lost_packets, 0);
         assert_eq!(parser.stats().completed_frames, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn inactive_consumer_short_circuit_preserves_frame_sync() -> TestResult {
+        let mut parser = RgbPacketStreamParser::new();
+        let jpeg1 = [0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9];
+        let jpeg2 = [0xFF, 0xD8, 0x11, 0x22, 0x33, 0x44, 0xFF, 0xD9];
+        let jpeg3 = [0xFF, 0xD8, 0x55, 0x66, 0x77, 0x88, 0x99, 0xFF, 0xD9];
+
+        let wire1 = build_rgb_wire_packet(100, 100, &jpeg1, 2, 128, None)?;
+        let wire2 = build_rgb_wire_packet(101, 101, &jpeg2, 1, 64, None)?;
+        let wire3 = build_rgb_wire_packet(102, 102, &jpeg3, 3, 256, None)?;
+
+        let mut emitted = Vec::new();
+        // Frame 1: inactive consumer across small chunks splitting the 56-byte footer.
+        for chunk in wire1.chunks(19) {
+            parser.feed_if_active(chunk, false, |pkt| {
+                emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
+            });
+        }
+        assert!(emitted.is_empty());
+        assert_eq!(parser.stats().skipped_not_ready, 1);
+        assert_eq!(parser.buffered_len(), 0);
+
+        // Frame 2: starts inactive, becomes active mid-frame -> finishes skipping frame 2 cleanly.
+        let split = wire2.len() / 2;
+        parser.feed_if_active(&wire2[..split], false, |pkt| {
+            emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
+        });
+        parser.feed_if_active(&wire2[split..], true, |pkt| {
+            emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
+        });
+        assert!(emitted.is_empty());
+        assert_eq!(parser.stats().skipped_not_ready, 2);
+        assert_eq!(parser.buffered_len(), 0);
+
+        // Frame 3: active consumer receives complete frame 3 byte-exact!
+        for chunk in wire3.chunks(31) {
+            parser.feed_if_active(chunk, true, |pkt| {
+                emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
+            });
+        }
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].0, 102);
+        assert_eq!(emitted[0].1, jpeg3);
+
+        // Transition active -> inactive mid-frame also finishes cleanly and syncs next frame.
+        emitted.clear();
+        let split3 = wire3.len() - 10;
+        parser.feed_if_active(&wire3[..split3], true, |pkt| {
+            emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
+        });
+        parser.feed_if_active(&wire3[split3..], false, |pkt| {
+            emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
+        });
+        assert!(emitted.is_empty());
+        assert_eq!(parser.stats().skipped_not_ready, 3);
+        assert_eq!(parser.buffered_len(), 0);
+        parser.feed_if_active(&wire1, true, |pkt| {
+            emitted.push((pkt.sequence, pkt.jpeg.to_vec()));
+        });
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].0, 100);
+        assert_eq!(emitted[0].1, jpeg1);
         Ok(())
     }
 }

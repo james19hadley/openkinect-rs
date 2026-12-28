@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 use freenect2::depth_packet_stream_parser::{
     DEPTH_SUBPACKET_FULL_SIZE, DepthPacketStreamParser, DepthSubPacketFooter,
 };
-use freenect2::rgb::{RgbPacketProcessor, decode_rgb_jpeg_into};
+use freenect2::rgb::{
+    RgbOutputFormat, RgbPacketProcessor, active_jpeg_backend, decode_rgb_jpeg_into,
+    decode_rgb_jpeg_rgba_into,
+};
 use freenect2::rgb_packet_stream_parser::{
     RGB_PACKET_FOOTER_SIZE, RGB_PACKET_MAGIC_9999, RGB_PACKET_MAGIC_BBBB,
     RGB_RAW_PACKET_HEADER_SIZE, RawRgbPacketHeader, RgbPacketFooter, RgbPacketStreamParser,
@@ -22,6 +25,7 @@ use freenect2::rgb_packet_stream_parser::{
 use freenect2::sync::{SyncMultiFrameReceiver, SyncedFramePair};
 use freenect2::tof_cpu::{DEPTH_PACKET_SUBFRAMES, DEPTH_SUBFRAME_BYTES};
 use freenect2::types::{COLOR_FRAME_BYTES, COLOR_HEIGHT, COLOR_WIDTH, DEPTH_PIXELS};
+use freenect2::usb::device::{ColorFrameSwap, DepthFrameSwap};
 use freenect2::usb::{ColorFrame, DepthFrame};
 
 fn bench_counts(release_warmup: usize, release_iters: usize) -> (usize, usize) {
@@ -205,8 +209,8 @@ fn build_realistic_1080p_jpeg(y_h: u8, y_v: u8, dri_mcus: u16) -> Vec<u8> {
         0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00,
     ]);
 
-    let mcu_cols = COLOR_WIDTH / (8 * usize::from(y_h));
-    let mcu_rows = COLOR_HEIGHT / (8 * usize::from(y_v));
+    let mcu_cols = COLOR_WIDTH.div_ceil(8 * usize::from(y_h));
+    let mcu_rows = COLOR_HEIGHT.div_ceil(8 * usize::from(y_v));
     let total_mcus = mcu_cols * mcu_rows;
     let dri = usize::from(dri_mcus);
 
@@ -468,8 +472,12 @@ fn verify_stream_parity_digests(
     }
 
     println!(
-        "parity_digests: depth={d_hash:016x} rgb_stream={r_hash:016x} dri120={:016x} dri1800={:016x} nodri={:016x} yuv420={:016x}",
-        j_hashes[0], j_hashes[1], j_hashes[2], j_hashes[3]
+        "parity_digests ({}): depth={d_hash:016x} rgb_stream={r_hash:016x} dri120={:016x} dri1800={:016x} nodri={:016x} yuv420={:016x}",
+        active_jpeg_backend(),
+        j_hashes[0],
+        j_hashes[1],
+        j_hashes[2],
+        j_hashes[3]
     );
     Ok(())
 }
@@ -513,12 +521,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
 
     // 2. RGB packet stream parser (realistic 128 KB bulk chunks)
+    let jpeg_422_dri50 = build_realistic_1080p_jpeg(2, 1, 50);
     let jpeg_422_dri = build_realistic_1080p_jpeg(2, 1, 120);
     let jpeg_422_dri1800 = build_realistic_1080p_jpeg(2, 1, 1800);
     let jpeg_422_nodri = build_realistic_1080p_jpeg(2, 1, 0);
     let jpeg_420_nodri = build_realistic_1080p_jpeg(2, 2, 0);
     println!(
-        "synthetic 1080p JPEGs: yuv422_dri120={} B, yuv422_dri1800={} B, yuv422_nodri={} B, yuv420_nodri={} B",
+        "synthetic 1080p JPEGs: yuv422_dri50={} B, yuv422_dri120={} B, yuv422_dri1800={} B, yuv422_nodri={} B, yuv420_nodri={} B",
+        jpeg_422_dri50.len(),
         jpeg_422_dri.len(),
         jpeg_422_dri1800.len(),
         jpeg_422_nodri.len(),
@@ -544,12 +554,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(())
     })?;
 
-    // 3. 1080p RGB JPEG decode (DRI YUV422 fine/coarse, non-DRI YUV422, non-DRI YUV420)
+    run_bench("rgb_stream_parser_512k_skip_idle", 10, 80, || {
+        for chunk in rgb_wire.chunks(0x8_0000) {
+            rgb_parser.feed_if_active(black_box(chunk), false, |_| {});
+        }
+        Ok(())
+    })?;
+
+    // 3. 1080p RGB JPEG decode (DRI YUV422 fine/coarse, non-DRI YUV422, non-DRI YUV420, RGBA8)
     let mut bgrx_out = vec![0_u8; COLOR_FRAME_BYTES];
     let mut rgb_proc = RgbPacketProcessor::new();
 
+    run_bench("rgb_jpeg_1080p_yuv422_dri50", 5, 40, || {
+        decode_rgb_jpeg_into(black_box(&jpeg_422_dri50), black_box(&mut bgrx_out))?;
+        Ok(())
+    })?;
+
+    run_bench("rgb_jpeg_1080p_yuv422_dri50_rgba", 5, 40, || {
+        decode_rgb_jpeg_rgba_into(black_box(&jpeg_422_dri50), black_box(&mut bgrx_out))?;
+        Ok(())
+    })?;
+
     run_bench("rgb_jpeg_1080p_yuv422_dri120", 5, 40, || {
         decode_rgb_jpeg_into(black_box(&jpeg_422_dri), black_box(&mut bgrx_out))?;
+        Ok(())
+    })?;
+
+    run_bench("rgb_jpeg_1080p_yuv422_dri120_rgba", 5, 40, || {
+        decode_rgb_jpeg_rgba_into(black_box(&jpeg_422_dri), black_box(&mut bgrx_out))?;
         Ok(())
     })?;
 
@@ -564,12 +596,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(())
     })?;
 
+    run_bench("rgb_jpeg_1080p_yuv422_nodri_rgba", 5, 30, || {
+        decode_rgb_jpeg_rgba_into(black_box(&jpeg_422_nodri), black_box(&mut bgrx_out))?;
+        Ok(())
+    })?;
+
     run_bench("rgb_jpeg_1080p_yuv420_nodri", 5, 30, || {
         decode_rgb_jpeg_into(black_box(&jpeg_420_nodri), black_box(&mut bgrx_out))?;
         Ok(())
     })?;
 
-    // 4. SyncMultiFrameReceiver throughput + contention latency
+    // 4. SyncMultiFrameReceiver throughput + zero-copy swap + contention latency
     let rx = SyncMultiFrameReceiver::with_max_sync_delta(Some(10));
     let mut synced = SyncedFramePair::new();
     let ir_src = vec![123.0_f32; DEPTH_PIXELS];
@@ -593,6 +630,33 @@ fn main() -> Result<(), Box<dyn Error>> {
             bgrx: black_box(&bgrx_src),
         });
         assert!(rx.wait_for_new_frame(Duration::from_millis(50), &mut synced));
+        black_box(synced.bgrx[0]);
+        Ok(())
+    })?;
+
+    let rx_swap = SyncMultiFrameReceiver::with_max_sync_delta(Some(10));
+    let mut ir_swap = vec![123.0_f32; DEPTH_PIXELS];
+    let mut depth_swap = vec![1500.0_f32; DEPTH_PIXELS];
+    let mut pixels_swap = vec![0x55_u8; COLOR_FRAME_BYTES];
+    run_bench("sync_pair_swap_zero_copy", 10, 80, || {
+        ts = ts.wrapping_add(33);
+        rx_swap.on_depth_swap(DepthFrameSwap {
+            sequence: ts,
+            timestamp: ts,
+            ir: black_box(&mut ir_swap),
+            depth: black_box(&mut depth_swap),
+            color_depth_map: None,
+        });
+        rx_swap.on_color_swap(ColorFrameSwap {
+            sequence: ts,
+            timestamp: ts.wrapping_add(1),
+            exposure: 16.0,
+            gain: 1.0,
+            gamma: 2.2,
+            format: RgbOutputFormat::Bgrx,
+            pixels: black_box(&mut pixels_swap),
+        });
+        assert!(rx_swap.wait_for_new_frame(Duration::from_millis(50), &mut synced));
         black_box(synced.bgrx[0]);
         Ok(())
     })?;

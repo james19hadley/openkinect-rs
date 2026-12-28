@@ -22,6 +22,7 @@ use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::Errno;
 use rustix::ioctl::{self, Getter, Ioctl, IoctlOutput, Opcode, Setter};
+use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use crate::error::{FreenectError, UsbError};
 use crate::protocol::CAM_CMD_MAX_BUF;
@@ -108,8 +109,9 @@ impl ReapBudget {
         if self.reaped >= self.max_urbs {
             return false;
         }
-        // Always permit at least one URB reap per call so `Duration::ZERO` or a `poll()` that
-        // waited until the timeout boundary still makes forward progress.
+        // Always permit at least one URB reap per call so a `poll()` that woke at the timeout
+        // boundary still makes forward progress. Non-blocking `Duration::ZERO` drains pass
+        // `deadline: None` and therefore drain all immediately ready URBs up to `max_urbs`.
         if self.reaped > 0
             && let Some(deadline) = self.deadline
             && now >= deadline
@@ -273,47 +275,119 @@ fn reap_urb_ndelay<Fd: AsFd>(fd: Fd) -> rustix::io::Result<*mut UsbfsUrbHeader> 
     }
 }
 
-/// Raw-pointer owned DMA buffer so moving `SlotBacking` never retags pointers handed to the
-/// kernel and only the retired URB's disjoint sub-slice is borrowed during callbacks.
-struct PinnedBuffer {
-    ptr: NonNull<u8>,
-    len: usize,
+/// Heap-allocated slice owned purely via a raw `*mut [T]` pointer (`Box::into_raw`).
+///
+/// Moving this wrapper by value never retags the pointee as `Unique`/`noalias` under
+/// Stacked/Tree Borrows, preserving raw pointers registered with Linux `usbdevfs`.
+struct RawHeapSlice<T> {
+    ptr: NonNull<[T]>,
 }
 
-impl PinnedBuffer {
-    fn new_zeroed(len: usize) -> Self {
-        let boxed = vec![0_u8; len].into_boxed_slice();
+// SAFETY: `RawHeapSlice<T>` exclusively owns its heap allocation like `Box<[T]>`.
+unsafe impl<T: Send> Send for RawHeapSlice<T> {}
+
+impl<T> RawHeapSlice<T> {
+    fn from_boxed_slice(boxed: Box<[T]>) -> Self {
         let raw = Box::into_raw(boxed);
-        // SAFETY: `Box::into_raw` is always non-null.
-        let ptr = unsafe { NonNull::new_unchecked(raw.cast::<u8>()) };
-        Self { ptr, len }
+        // SAFETY: `Box::into_raw` always returns a non-null pointer.
+        let ptr = unsafe { NonNull::new_unchecked(raw) };
+        Self { ptr }
     }
 
-    const fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr().cast_const()
-    }
-
-    const fn as_mut_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
+    const fn as_mut_ptr(&self) -> *mut T {
+        self.ptr.as_ptr().cast::<T>()
     }
 }
 
-impl Drop for PinnedBuffer {
+impl<T> Drop for RawHeapSlice<T> {
     fn drop(&mut self) {
-        let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len);
-        // SAFETY: `self.ptr` and `self.len` originated from `Box::into_raw(Box<[u8]>)` and
-        // `SlotBacking` is only dropped once no kernel URB references this buffer.
+        // SAFETY: `self.ptr` was created by `Box::into_raw` and `SlotBacking` is only dropped
+        // once no kernel URB references this allocation.
         unsafe {
-            drop(Box::from_raw(slice_ptr));
+            drop(Box::from_raw(self.ptr.as_ptr()));
         }
     }
 }
 
-/// Heap-pinned `usbdevfs_urb` + trailing `iso_frame_desc[]` allocation managed via raw pointer so
-/// moving the handle never retags kernel-visible pointers.
+/// Backing payload buffer for one Linux `usbdevfs` isochronous URB.
+///
+/// Prefers zero-copy `usbdevfs` `mmap` (eliminating per-URB kernel `alloc_pages` +
+/// `copy_to_user` + `__free_pages` across Kinect v1 depth + video ISO streams), automatically
+/// falling back to a raw-owned heap slice on `ENOMEM`/`EINVAL`/unsupported fds.
+enum UrbBuffer {
+    Mmap { ptr: NonNull<u8>, len: usize },
+    Heap(RawHeapSlice<u8>),
+}
+
+// SAFETY: `UrbBuffer` exclusively owns either its `mmap` VMA or its `RawHeapSlice<u8>`.
+unsafe impl Send for UrbBuffer {}
+
+impl UrbBuffer {
+    fn allocate<Fd: AsFd>(fd: Fd, len: usize, allow_mmap: bool) -> (Self, bool) {
+        if allow_mmap && len > 0 {
+            // SAFETY: `null_mut()` requests a kernel-chosen page-aligned coherent DMA mapping on
+            // `fd`. Any failure (`ENOMEM` when `usbfs_memory_mb` is tight, `EINVAL`, `ENOSYS`,
+            // non-`usbfs` fd) cleanly falls back to heap memory below.
+            let mapped = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    ProtFlags::READ | ProtFlags::WRITE,
+                    MapFlags::SHARED,
+                    fd,
+                    0,
+                )
+            };
+            if let Ok(raw) = mapped
+                && let Some(ptr) = NonNull::new(raw.cast::<u8>())
+            {
+                return (Self::Mmap { ptr, len }, true);
+            }
+        }
+        (
+            Self::Heap(RawHeapSlice::from_boxed_slice(
+                vec![0_u8; len].into_boxed_slice(),
+            )),
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    fn from_heap(boxed: Box<[u8]>) -> Self {
+        Self::Heap(RawHeapSlice::from_boxed_slice(boxed))
+    }
+
+    const fn as_mut_ptr(&self) -> *mut u8 {
+        match self {
+            Self::Mmap { ptr, .. } => ptr.as_ptr(),
+            Self::Heap(slice) => slice.as_mut_ptr(),
+        }
+    }
+
+    #[cfg(test)]
+    const fn is_mmap(&self) -> bool {
+        matches!(self, Self::Mmap { .. })
+    }
+}
+
+impl Drop for UrbBuffer {
+    fn drop(&mut self) {
+        if let Self::Mmap { ptr, len } = *self {
+            // SAFETY: `ptr` and `len` came directly from `rustix::mm::mmap` in `Self::allocate`,
+            // and `SlotBacking` is only dropped once every URB in the slot has retired from the
+            // kernel (otherwise `stop_stream` intentionally leaks `Arc<SlotBacking>`).
+            let _ = unsafe { munmap(ptr.as_ptr().cast::<c_void>(), len) };
+        }
+    }
+}
+
+/// Heap-pinned `usbdevfs_urb` + trailing `iso_frame_desc[]` allocation paired with its per-URB
+/// DMA payload [`UrbBuffer`], managed via raw pointers so moving the handle never retags
+/// kernel-visible pointers under Stacked/Tree Borrows.
 struct OwnedIsoUrb {
-    ptr: NonNull<u64>,
-    words: usize,
+    storage: RawHeapSlice<u64>,
+    _data_buf: UrbBuffer,
+    buf_ptr: *mut u8,
     num_packets: usize,
 }
 
@@ -321,7 +395,7 @@ impl OwnedIsoUrb {
     fn new(
         tag: usize,
         endpoint: u8,
-        buf_ptr: *mut u8,
+        data_buf: UrbBuffer,
         xfer_len_i32: i32,
         num_packets: usize,
         packet_len_u32: u32,
@@ -336,18 +410,23 @@ impl OwnedIsoUrb {
             .checked_add(descs_bytes)
             .ok_or(FreenectError::Usb(UsbError::InvalidParam))?;
         let words = total_bytes.div_ceil(size_of::<u64>());
-        let raw = Box::into_raw(vec![0_u64; words].into_boxed_slice());
-        // SAFETY: `Box::into_raw` is always non-null.
-        let ptr = unsafe { NonNull::new_unchecked(raw.cast::<u64>()) };
+        let storage = RawHeapSlice::from_boxed_slice(vec![0_u64; words].into_boxed_slice());
+        // Derive the payload pointer once before moving `data_buf` into `Self` so moving
+        // `OwnedIsoUrb` never retags the backing allocation.
+        let buf_ptr = data_buf.as_mut_ptr();
         let owned = Self {
-            ptr,
-            words,
+            storage,
+            _data_buf: data_buf,
+            buf_ptr,
             num_packets,
         };
 
-        // SAFETY: `owned` was just allocated exclusively and has not been submitted to the kernel.
+        let hdr_ptr = owned.as_ptr();
+        // SAFETY: `storage` is 8-byte aligned and sized for `UsbfsUrbHeader` followed by
+        // `num_packets` `UsbfsIsoPacketDesc` elements. Writing purely through raw pointers avoids
+        // creating `&mut` retags over kernel-shared URB memory.
         unsafe {
-            *owned.as_ptr() = UsbfsUrbHeader {
+            hdr_ptr.write(UsbfsUrbHeader {
                 ep_type: USBDEVFS_URB_TYPE_ISO,
                 endpoint,
                 status: 0,
@@ -360,33 +439,31 @@ impl OwnedIsoUrb {
                 error_count: 0,
                 signr: 0,
                 usercontext: std::ptr::without_provenance_mut(tag),
-            };
-            let descs = std::slice::from_raw_parts_mut(owned.iso_descs_ptr(), num_packets);
-            for desc in descs {
-                *desc = UsbfsIsoPacketDesc {
+            });
+            let descs_base = hdr_ptr.add(1).cast::<UsbfsIsoPacketDesc>();
+            for i in 0..num_packets {
+                descs_base.add(i).write(UsbfsIsoPacketDesc {
                     length: packet_len_u32,
                     actual_length: 0,
                     status: 0,
-                };
+                });
             }
         }
         Ok(owned)
     }
 
     const fn as_ptr(&self) -> *mut UsbfsUrbHeader {
-        self.ptr.as_ptr().cast::<UsbfsUrbHeader>()
+        self.storage.as_mut_ptr().cast::<UsbfsUrbHeader>()
+    }
+
+    const fn buf_ptr(&self) -> *mut u8 {
+        self.buf_ptr
     }
 
     const fn iso_descs_ptr(&self) -> *mut UsbfsIsoPacketDesc {
         // SAFETY: `iso_frame_desc` immediately follows `UsbfsUrbHeader` inside the
         // `header_bytes + descs_bytes` allocation; 8-byte base alignment >= 4.
-        unsafe {
-            self.ptr
-                .as_ptr()
-                .cast::<UsbfsUrbHeader>()
-                .add(1)
-                .cast::<UsbfsIsoPacketDesc>()
-        }
+        unsafe { self.as_ptr().add(1).cast::<UsbfsIsoPacketDesc>() }
     }
 
     /// Borrow the trailing `iso_frame_desc` array for a retired (not in-flight) URB.
@@ -395,6 +472,7 @@ impl OwnedIsoUrb {
     ///
     /// Caller must ensure this URB is not currently in flight in the kernel and no concurrent
     /// mutable access to this URB exists.
+    #[cfg(test)]
     unsafe fn iso_descs(&self) -> &[UsbfsIsoPacketDesc] {
         // SAFETY: `iso_frame_desc` immediately follows `UsbfsUrbHeader`; 8-byte base alignment >= 4.
         unsafe { std::slice::from_raw_parts(self.iso_descs_ptr().cast_const(), self.num_packets) }
@@ -406,50 +484,38 @@ impl OwnedIsoUrb {
     ///
     /// Caller must hold `slots` mutex and guarantee this URB is not currently in flight.
     unsafe fn reset_for_resubmit(&self, packet_len_u32: u32) {
-        // SAFETY: Exclusive access to retired URB guaranteed by caller; write header fields via
-        // raw pointer so no `&mut UsbfsUrbHeader` reference aliases the trailing descriptor array.
+        let hdr = self.as_ptr();
+        let descs_base = self.iso_descs_ptr();
+        // SAFETY: Exclusive access to retired URB guaranteed by caller; write header and
+        // descriptor fields purely via raw pointers so no `&mut` reference aliases sibling fields.
         unsafe {
-            let hdr = self.as_ptr();
-            (*hdr).status = 0;
-            (*hdr).actual_length = 0;
-            (*hdr).error_count = 0;
-            let descs = std::slice::from_raw_parts_mut(self.iso_descs_ptr(), self.num_packets);
-            for desc in descs {
-                desc.length = packet_len_u32;
-                desc.actual_length = 0;
-                desc.status = 0;
+            std::ptr::addr_of_mut!((*hdr).status).write(0);
+            std::ptr::addr_of_mut!((*hdr).actual_length).write(0);
+            std::ptr::addr_of_mut!((*hdr).error_count).write(0);
+            for i in 0..self.num_packets {
+                let desc_ptr = descs_base.add(i);
+                std::ptr::addr_of_mut!((*desc_ptr).length).write(packet_len_u32);
+                std::ptr::addr_of_mut!((*desc_ptr).actual_length).write(0);
+                std::ptr::addr_of_mut!((*desc_ptr).status).write(0);
             }
         }
     }
 }
 
-impl Drop for OwnedIsoUrb {
-    fn drop(&mut self) {
-        let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.words);
-        // SAFETY: `self.ptr` and `self.words` came from `Box::into_raw(Box<[u64]>)` and
-        // `SlotBacking` is only dropped when no URB in the slot remains in flight.
-        unsafe {
-            drop(Box::from_raw(slice_ptr));
-        }
-    }
-}
-
-/// Pinned kernel-visible URB + DMA buffer backing for a single stream slot.
+/// Pinned kernel-visible URB + per-URB DMA buffer backing for a single stream slot.
 ///
-/// Wrapped in `Arc` so `reap_available` can read a retired URB's slice during an unlocked user
-/// callback without racing `stop_stream`, and `stop_stream` can intentionally leak `Arc<SlotBacking>`
-/// if any kernel URB failed to retire before timeout.
+/// Wrapped in `Arc` so `reap_available` can read a retired URB's independent [`UrbBuffer`] during
+/// an unlocked user callback without racing `stop_stream`, and `stop_stream` can intentionally
+/// leak `Arc<SlotBacking>` if any kernel URB failed to retire before timeout.
 struct SlotBacking {
-    pkts_per_xfer: usize,
     pkt_len: usize,
     pkt_len_u32: u32,
     urbs: Box<[OwnedIsoUrb]>,
-    data_buf: PinnedBuffer,
 }
 
-// SAFETY: `SlotBacking` owns heap-pinned `urbs` and `data_buf`. Each URB `i` and its disjoint
-// `data_buf` slice `[i * xfer_bytes .. (i + 1) * xfer_bytes]` is accessed exclusively by either
-// the kernel (`in_flight[i] == true`) or the single thread that reaped URB `i` (`in_flight[i] == false`).
+// SAFETY: `SlotBacking` owns heap-pinned `urbs` and each URB's independent `UrbBuffer` (`mmap`
+// VMA or `RawHeapSlice<u8>`). Each URB `i` is accessed exclusively by either the kernel
+// (`in_flight[i] == true`) or the single thread that reaped URB `i` (`in_flight[i] == false`).
 unsafe impl Send for SlotBacking {}
 // SAFETY: See above: disjoint per-URB ownership serialized by `USBDEVFS_REAPURBNDELAY` + `slots` mutex.
 unsafe impl Sync for SlotBacking {}
@@ -579,7 +645,7 @@ impl UsbfsCameraHandle {
         let xfer_bytes = pkts_per_xfer
             .checked_mul(pkt_len)
             .ok_or(FreenectError::Usb(UsbError::InvalidParam))?;
-        let total_buf_len = num_xfers
+        let _ = num_xfers
             .checked_mul(xfer_bytes)
             .ok_or(FreenectError::Usb(UsbError::InvalidParam))?;
         let xfer_len_i32 =
@@ -588,17 +654,18 @@ impl UsbfsCameraHandle {
             u32::try_from(pkt_len).map_err(|_| FreenectError::Usb(UsbError::InvalidParam))?;
 
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) & URB_GEN_MASK;
-        let data_buf = PinnedBuffer::new_zeroed(total_buf_len);
-        let buf_base = data_buf.as_mut_ptr();
         let mut urbs = Vec::with_capacity(num_xfers);
+        let mut try_mmap = true;
         for i in 0..num_xfers {
-            // SAFETY: `data_buf` spans `num_xfers * xfer_bytes` and stays pinned inside `SlotBacking`.
-            let buf_ptr = unsafe { buf_base.add(i * xfer_bytes) };
+            let (data_buf, used_mmap) = UrbBuffer::allocate(&self.fd, xfer_bytes, try_mmap);
+            if !used_mmap {
+                try_mmap = false;
+            }
             let tag = encode_urb_tag(generation, slot_idx, i);
             urbs.push(OwnedIsoUrb::new(
                 tag,
                 endpoint,
-                buf_ptr,
+                data_buf,
                 xfer_len_i32,
                 pkts_per_xfer,
                 pkt_len_u32,
@@ -607,11 +674,9 @@ impl UsbfsCameraHandle {
 
         let active = Arc::new(AtomicBool::new(true));
         let backing = Arc::new(SlotBacking {
-            pkts_per_xfer,
             pkt_len,
             pkt_len_u32,
             urbs: urbs.into_boxed_slice(),
-            data_buf,
         });
         let slot = StreamSlot {
             generation,
@@ -782,12 +847,28 @@ impl UsbfsCameraHandle {
             return Ok(());
         }
 
+        // Non-blocking drain (`Some(Duration::ZERO)`): skip `poll()` completely and reap all
+        // immediately completed URBs until `EAGAIN` (capped at `MAX_REAP_PER_CALL`) so render-loop
+        // callers never starve when multiple URBs complete between polls.
+        if timeout == Some(Duration::ZERO) {
+            return self.reap_available(ReapBudget::new(MAX_REAP_PER_CALL, None));
+        }
+
         let start = Instant::now();
         let deadline = timeout.and_then(|dur| start.checked_add(dur));
         let ts = duration_to_timespec(timeout);
         let mut fds = [PollFd::new(&self.fd, PollFlags::OUT)];
         match poll(&mut fds, Some(&ts)) {
-            Ok(_) | Err(Errno::INTR) => {}
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                let revents = fds[0].revents();
+                if !revents
+                    .intersects(PollFlags::OUT | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                {
+                    return Ok(());
+                }
+            }
+            Err(Errno::INTR) => {}
             Err(Errno::NODEV) => {
                 self.device_dead.store(true, Ordering::Release);
                 return Err(FreenectError::DeviceDisconnected);
@@ -856,6 +937,16 @@ impl UsbfsCameraHandle {
             return Ok(());
         }
 
+        if timeout == Some(Duration::ZERO) {
+            return if let Some(active_cams) = overflow_cams {
+                Self::reap_nonblocking_slice(&active_cams)
+            } else {
+                Self::reap_nonblocking_slice(
+                    &Self::materialize_inline_refs(cameras, &inline_cams, inline_len)[..inline_len],
+                )
+            };
+        }
+
         let start = Instant::now();
         let deadline = timeout.and_then(|dur| start.checked_add(dur));
         let ts = duration_to_timespec(timeout);
@@ -867,16 +958,7 @@ impl UsbfsCameraHandle {
                 .collect();
             Self::poll_and_reap_slice(&active_cams, &mut fds, ts, deadline)
         } else {
-            // `inline_len` is in `2..=INLINE_POLL_CAMS`, and `inline_cams[..inline_len]` are all `Some`.
-            let mut active_refs: [&Arc<Self>; INLINE_POLL_CAMS] = [&cameras[0]; INLINE_POLL_CAMS];
-            for (dst, src) in active_refs[..inline_len]
-                .iter_mut()
-                .zip(inline_cams[..inline_len].iter())
-            {
-                if let Some(cam) = *src {
-                    *dst = cam;
-                }
-            }
+            let active_refs = Self::materialize_inline_refs(cameras, &inline_cams, inline_len);
             let mut fds_arr: [PollFd<'_>; INLINE_POLL_CAMS] = [
                 PollFd::new(&active_refs[0].fd, PollFlags::OUT),
                 PollFd::new(&active_refs[1].fd, PollFlags::OUT),
@@ -892,6 +974,41 @@ impl UsbfsCameraHandle {
         }
     }
 
+    fn materialize_inline_refs<'a>(
+        cameras: &'a [Arc<Self>],
+        inline_cams: &[Option<&'a Arc<Self>>; INLINE_POLL_CAMS],
+        inline_len: usize,
+    ) -> [&'a Arc<Self>; INLINE_POLL_CAMS] {
+        let mut active_refs: [&Arc<Self>; INLINE_POLL_CAMS] = [&cameras[0]; INLINE_POLL_CAMS];
+        for (dst, src) in active_refs[..inline_len]
+            .iter_mut()
+            .zip(inline_cams[..inline_len].iter())
+        {
+            if let Some(cam) = *src {
+                *dst = cam;
+            }
+        }
+        active_refs
+    }
+
+    fn reap_nonblocking_slice(active_cams: &[&Arc<Self>]) -> Result<(), FreenectError> {
+        let mut disconnected = false;
+        for cam in active_cams {
+            match cam.reap_available(ReapBudget::new(MAX_REAP_PER_CALL, None)) {
+                Ok(()) => {}
+                Err(FreenectError::DeviceDisconnected) => disconnected = true,
+                Err(err) => return Err(err),
+            }
+            if cam.is_device_dead() {
+                disconnected = true;
+            }
+        }
+        if disconnected {
+            return Err(FreenectError::DeviceDisconnected);
+        }
+        Ok(())
+    }
+
     fn poll_and_reap_slice(
         active_cams: &[&Arc<Self>],
         fds: &mut [PollFd<'_>],
@@ -899,6 +1016,7 @@ impl UsbfsCameraHandle {
         deadline: Option<Instant>,
     ) -> Result<(), FreenectError> {
         match poll(fds, Some(&ts)) {
+            Ok(0) => return Ok(()),
             Ok(_) | Err(Errno::INTR) => {}
             Err(Errno::NODEV) => return Err(FreenectError::DeviceDisconnected),
             Err(err) => return Err(errno_to_freenect(err)),
@@ -966,10 +1084,13 @@ impl UsbfsCameraHandle {
             budget.record_reap();
 
             // SAFETY: Kernel returned a pointer to one of our pinned `OwnedIsoUrb`s (even for a
-            // previously timed-out/leaked slot, `SlotBacking` remains valid in memory).
+            // previously timed-out/leaked slot, `SlotBacking` remains valid in memory). Read
+            // fields through raw pointers so we never narrow provenance over trailing descriptors.
             let (tag, urb_status) = unsafe {
-                let hdr = &*urb_ptr;
-                (hdr.usercontext.addr(), hdr.status)
+                (
+                    std::ptr::addr_of!((*urb_ptr).usercontext).read().addr(),
+                    std::ptr::addr_of!((*urb_ptr).status).read(),
+                )
             };
             let (tag_gen, slot_idx, urb_idx) = decode_urb_tag(tag);
 
@@ -1095,15 +1216,17 @@ fn invoke_urb_callback(
         let Ok(mut cb) = on_packets.lock() else {
             return true;
         };
-        let base_offset = urb_idx * backing.pkts_per_xfer * backing.pkt_len;
-        // SAFETY: `urb_idx` is retired (`in_flight == false`) and `backing` is kept alive
-        // by our `Arc<SlotBacking>` clone; no other code mutates `urbs[urb_idx]` until we
-        // re-acquire `slots` and resubmit it.
-        let descs = unsafe { backing.urbs[urb_idx].iso_descs() };
+        let urb = &backing.urbs[urb_idx];
+        let urb_buf_base = urb.buf_ptr().cast_const();
+        let descs_base = urb.iso_descs_ptr().cast_const();
         let mut batch: [&[u8]; BATCH_STACK_CAP] = [&[]; BATCH_STACK_CAP];
         let mut count = 0_usize;
 
-        for (pkt_idx, desc) in descs.iter().enumerate() {
+        for pkt_idx in 0..urb.num_packets {
+            // SAFETY: `urb_idx` is retired (`in_flight == false`) and `backing` is kept alive
+            // by our `Arc<SlotBacking>` clone; no other code mutates `urbs[urb_idx]` until we
+            // re-acquire `slots` and resubmit it.
+            let desc = unsafe { std::ptr::read(descs_base.add(pkt_idx)) };
             if desc.status != 0 {
                 continue;
             }
@@ -1111,11 +1234,11 @@ fn invoke_urb_callback(
                 .unwrap_or(0)
                 .min(backing.pkt_len);
             if actual > 0 {
-                let start = base_offset + pkt_idx * backing.pkt_len;
-                // SAFETY: `start + actual <= backing.data_buf.len()` and `urb_idx` is not in
-                // flight in the kernel while reading its packet slice.
+                // SAFETY: `pkt_idx * backing.pkt_len + actual <= urb.num_packets * backing.pkt_len`
+                // and `urb_idx` is not in flight in the kernel while reading its independent
+                // `UrbBuffer`.
                 let pkt = unsafe {
-                    std::slice::from_raw_parts(backing.data_buf.as_ptr().add(start), actual)
+                    std::slice::from_raw_parts(urb_buf_base.add(pkt_idx * backing.pkt_len), actual)
                 };
                 batch[count] = pkt;
                 count += 1;
@@ -1310,11 +1433,19 @@ mod tests {
     fn reap_budget_enforces_iteration_cap_and_deadline() {
         let now = Instant::now();
 
-        // Always allows at least one reap even if deadline already elapsed (Duration::ZERO).
-        let mut zero_budget = ReapBudget::new(64, Some(now));
-        assert!(zero_budget.can_continue(now));
-        zero_budget.record_reap();
-        assert!(!zero_budget.can_continue(now));
+        // Elapsed deadline still permits one reap for forward progress after a timed poll().
+        let mut elapsed_budget = ReapBudget::new(64, Some(now));
+        assert!(elapsed_budget.can_continue(now));
+        elapsed_budget.record_reap();
+        assert!(!elapsed_budget.can_continue(now));
+
+        // Non-blocking `Duration::ZERO` drain passes `deadline: None` and drains up to `max_urbs`.
+        let mut nonblocking = ReapBudget::new(MAX_REAP_PER_CALL, None);
+        for _ in 0..MAX_REAP_PER_CALL {
+            assert!(nonblocking.can_continue(now));
+            nonblocking.record_reap();
+        }
+        assert!(!nonblocking.can_continue(now));
 
         // Without deadline, still caps at max_urbs.
         let mut capped = ReapBudget::new(3, None);
@@ -1335,24 +1466,28 @@ mod tests {
     }
 
     #[test]
-    fn pinned_buffer_and_owned_iso_urb_preserve_raw_provenance_across_moves()
+    fn owned_iso_urb_and_urb_buffer_preserve_raw_provenance_across_moves()
     -> Result<(), Box<dyn std::error::Error>> {
-        let data_buf = PinnedBuffer::new_zeroed(2 * 2048);
-        let base = data_buf.as_mut_ptr();
         let mut urbs = Vec::with_capacity(2);
         for idx in 0..2 {
-            // SAFETY: `data_buf` owns `2 * 2048` bytes pinned via `Box::into_raw`.
-            let buf_ptr = unsafe { base.add(idx * 2048) };
+            let data_buf = UrbBuffer::from_heap(vec![0_u8; 2048].into_boxed_slice());
             let tag = encode_urb_tag(7, DEPTH_STREAM_SLOT, idx);
-            urbs.push(OwnedIsoUrb::new(tag, 0x82, buf_ptr, 2048, 4, 512)?);
+            urbs.push(OwnedIsoUrb::new(tag, 0x82, data_buf, 2048, 4, 512)?);
         }
-        let moved = (urbs.into_boxed_slice(), data_buf);
-        for (idx, urb) in moved.0.iter().enumerate() {
+        let backing = Arc::new(SlotBacking {
+            pkt_len: 512,
+            pkt_len_u32: 512,
+            urbs: urbs.into_boxed_slice(),
+        });
+        for (idx, urb) in backing.urbs.iter().enumerate() {
             let hdr_ptr = urb.as_ptr();
             // SAFETY: URB is retired (never submitted to kernel) and exclusively owned here.
             unsafe {
                 std::ptr::addr_of_mut!((*hdr_ptr).status).write(-2);
                 std::ptr::addr_of_mut!((*hdr_ptr).actual_length).write(512);
+                let descs = urb.iso_descs_ptr();
+                std::ptr::addr_of_mut!((*descs.add(1)).actual_length).write(128);
+                std::ptr::addr_of_mut!((*descs.add(1)).status).write(1);
                 urb.reset_for_resubmit(512);
                 assert_eq!(std::ptr::addr_of!((*hdr_ptr).status).read(), 0);
                 assert_eq!(std::ptr::addr_of!((*hdr_ptr).actual_length).read(), 0);
@@ -1361,8 +1496,9 @@ mod tests {
                     (7, DEPTH_STREAM_SLOT, idx)
                 );
                 let buf = std::ptr::addr_of!((*hdr_ptr).buffer).read();
+                assert_eq!(buf, urb.buf_ptr());
                 buf.write(0x5A);
-                assert_eq!(*moved.1.as_ptr().add(idx * 2048), 0x5A);
+                assert_eq!(urb.buf_ptr().read(), 0x5A);
                 assert_eq!(urb.iso_descs().len(), 4);
                 for d in urb.iso_descs() {
                     assert_eq!(d.length, 512);
@@ -1370,6 +1506,92 @@ mod tests {
                     assert_eq!(d.status, 0);
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invoke_urb_callback_filters_errors_clamps_lengths_and_skips_empty_packets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut payload = vec![0_u8; 4 * 16];
+        payload[0..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        payload[16..32].fill(0xAB);
+        payload[48..64].copy_from_slice(&[0x10; 16]);
+        let urb = OwnedIsoUrb::new(
+            encode_urb_tag(1, DEPTH_STREAM_SLOT, 0),
+            0x82,
+            UrbBuffer::from_heap(payload.into_boxed_slice()),
+            64,
+            4,
+            16,
+        )?;
+        // SAFETY: URB is not submitted; populate simulated kernel completion descriptors.
+        unsafe {
+            let descs = urb.iso_descs_ptr();
+            // pkt 0: valid 6 bytes
+            std::ptr::addr_of_mut!((*descs.add(0)).actual_length).write(6);
+            std::ptr::addr_of_mut!((*descs.add(0)).status).write(0);
+            // pkt 1: non-zero status -> must be skipped
+            std::ptr::addr_of_mut!((*descs.add(1)).actual_length).write(16);
+            std::ptr::addr_of_mut!((*descs.add(1)).status).write(1);
+            // pkt 2: zero-length -> skipped by Kinect v1 callback
+            std::ptr::addr_of_mut!((*descs.add(2)).actual_length).write(0);
+            std::ptr::addr_of_mut!((*descs.add(2)).status).write(0);
+            // pkt 3: over-reported length -> clamped to `pkt_len = 16`
+            std::ptr::addr_of_mut!((*descs.add(3)).actual_length).write(99);
+            std::ptr::addr_of_mut!((*descs.add(3)).status).write(0);
+        }
+
+        let backing = Arc::new(SlotBacking {
+            pkt_len: 16,
+            pkt_len_u32: 16,
+            urbs: vec![urb].into_boxed_slice(),
+        });
+        let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_clone = Arc::clone(&received);
+        let on_packets: Mutex<PacketBatchCallback> = Mutex::new(Box::new(move |pkts| {
+            if let Ok(mut guard) = recv_clone.lock() {
+                for &pkt in pkts {
+                    guard.push(pkt.to_vec());
+                }
+            }
+        }));
+
+        assert!(!invoke_urb_callback(&backing, &on_packets, 0));
+        let got = received.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(got[1], vec![0x10; 16]);
+        Ok(())
+    }
+
+    #[test]
+    fn urb_buffer_falls_back_to_heap_on_unmappable_fd_and_drops_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Heap path runs under Miri (Stacked & Tree Borrows + Strict Provenance) without OS syscalls.
+        let (heap_direct, used_mmap_disabled) = UrbBuffer::allocate(std::io::stdin(), 4096, false);
+        assert!(!used_mmap_disabled);
+        assert!(!heap_direct.is_mmap());
+        // SAFETY: `heap_direct` owns a 4096-byte heap allocation.
+        unsafe {
+            heap_direct.as_mut_ptr().write(0xA5);
+            assert_eq!(heap_direct.as_mut_ptr().read(), 0xA5);
+        }
+        drop(heap_direct);
+
+        // Live OS `mmap` fallback probe uses `open("/dev/null")` + `mmap(2)`, skipped under Miri isolation.
+        #[cfg(not(miri))]
+        {
+            let dev_null = std::fs::File::open("/dev/null")?;
+            let (buf, used_mmap) = UrbBuffer::allocate(&dev_null, 4096, true);
+            assert!(!used_mmap);
+            assert!(!buf.is_mmap());
+            // SAFETY: `buf` owns a 4096-byte heap allocation.
+            unsafe {
+                buf.as_mut_ptr().write(0x5A);
+                assert_eq!(buf.as_mut_ptr().read(), 0x5A);
+            }
+            drop(buf);
         }
         Ok(())
     }

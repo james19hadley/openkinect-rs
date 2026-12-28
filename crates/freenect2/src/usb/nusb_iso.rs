@@ -26,6 +26,7 @@ use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::Errno;
 use rustix::ioctl::{self, Getter, Ioctl, IoctlOutput, Opcode, Setter};
+use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use crate::error::{Freenect2Error, UsbError};
 
@@ -243,10 +244,87 @@ impl<T> Drop for RawHeapSlice<T> {
     }
 }
 
-/// Pinned heap allocation storing a `UsbfsUrbHeader` immediately followed by `num_packets`
-/// `UsbfsIsoPacketDesc` elements in 8-byte-aligned `u64` storage.
+/// Backing payload buffer for one Linux `usbdevfs` isochronous URB.
+///
+/// Prefers zero-copy `usbdevfs` `mmap` (eliminating kernel `copy_to_user` of `~52 MB/s`),
+/// automatically falling back to a raw-owned heap slice on `ENOMEM`/`EINVAL`/unsupported fds.
+enum UrbBuffer {
+    Mmap { ptr: NonNull<u8>, len: usize },
+    Heap(RawHeapSlice<u8>),
+}
+
+// SAFETY: `UrbBuffer` exclusively owns either its `mmap` VMA or its `RawHeapSlice<u8>`.
+unsafe impl Send for UrbBuffer {}
+
+impl UrbBuffer {
+    fn allocate<Fd: AsFd>(fd: Fd, len: usize, allow_mmap: bool) -> (Self, bool) {
+        if allow_mmap && len > 0 {
+            // SAFETY: `null_mut()` requests a kernel-chosen page-aligned coherent DMA mapping on
+            // `fd`. Any failure (`ENOMEM` when `usbfs_memory_mb` is tight, `EINVAL`, `ENOSYS`,
+            // non-`usbfs` fd) cleanly falls back to heap memory below.
+            let mapped = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    ProtFlags::READ | ProtFlags::WRITE,
+                    MapFlags::SHARED,
+                    fd,
+                    0,
+                )
+            };
+            if let Ok(raw) = mapped
+                && let Some(ptr) = NonNull::new(raw.cast::<u8>())
+            {
+                return (Self::Mmap { ptr, len }, true);
+            }
+        }
+        (
+            Self::Heap(RawHeapSlice::from_boxed_slice(
+                vec![0_u8; len].into_boxed_slice(),
+            )),
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    fn from_heap(boxed: Box<[u8]>) -> Self {
+        Self::Heap(RawHeapSlice::from_boxed_slice(boxed))
+    }
+
+    const fn as_mut_ptr(&self) -> *mut u8 {
+        match self {
+            Self::Mmap { ptr, .. } => ptr.as_ptr(),
+            Self::Heap(slice) => slice.as_mut_ptr(),
+        }
+    }
+
+    #[cfg(test)]
+    const fn is_mmap(&self) -> bool {
+        matches!(self, Self::Mmap { .. })
+    }
+
+    fn leak(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for UrbBuffer {
+    fn drop(&mut self) {
+        if let Self::Mmap { ptr, len } = *self {
+            // SAFETY: `ptr` and `len` came directly from `rustix::mm::mmap` in `Self::allocate`,
+            // and `Drop` only runs once the owning URB has retired from the kernel.
+            let _ = unsafe { munmap(ptr.as_ptr().cast::<c_void>(), len) };
+        }
+    }
+}
+
+/// Pinned allocation storing a `UsbfsUrbHeader` immediately followed by `num_packets`
+/// `UsbfsIsoPacketDesc` elements in 8-byte-aligned `u64` storage, paired with its backing
+/// DMA payload [`UrbBuffer`].
 struct OwnedIsoUrb {
     storage: RawHeapSlice<u64>,
+    data_buf: UrbBuffer,
+    buf_ptr: *mut u8,
     num_packets: usize,
 }
 
@@ -254,7 +332,7 @@ impl OwnedIsoUrb {
     fn new(
         index: usize,
         endpoint: u8,
-        buf_ptr: *mut u8,
+        data_buf: UrbBuffer,
         xfer_len_i32: i32,
         num_packets: usize,
         packet_len_u32: u32,
@@ -270,8 +348,13 @@ impl OwnedIsoUrb {
             .ok_or(Freenect2Error::Usb(UsbError::InvalidParam))?;
         let words = total_bytes.div_ceil(size_of::<u64>());
         let storage = RawHeapSlice::from_boxed_slice(vec![0_u64; words].into_boxed_slice());
+        // Derive raw payload pointer once before storing `data_buf` so moving `OwnedIsoUrb`
+        // never retags the backing allocation under Stacked/Tree Borrows.
+        let buf_ptr = data_buf.as_mut_ptr();
         let owned = Self {
             storage,
+            data_buf,
+            buf_ptr,
             num_packets,
         };
 
@@ -311,6 +394,10 @@ impl OwnedIsoUrb {
         self.storage.as_mut_ptr().cast::<UsbfsUrbHeader>()
     }
 
+    const fn buf_ptr(&self) -> *mut u8 {
+        self.buf_ptr
+    }
+
     const fn iso_descs_ptr(&self) -> *mut UsbfsIsoPacketDesc {
         // SAFETY: `iso_frame_desc` starts immediately after `UsbfsUrbHeader` (offset `size_of::<UsbfsUrbHeader>()`,
         // 8-byte aligned on 64-bit / 4-byte aligned on 32-bit, >= `align_of::<UsbfsIsoPacketDesc>()`).
@@ -345,6 +432,7 @@ impl OwnedIsoUrb {
 
     fn leak(self) {
         self.storage.leak();
+        self.data_buf.leak();
     }
 }
 
@@ -395,12 +483,9 @@ impl CancelState {
 
 struct WorkerState {
     cancel: Arc<CancelState>,
-    num_packets: usize,
     packet_size: usize,
     packet_len_u32: u32,
     urbs: Option<Vec<OwnedIsoUrb>>,
-    data_buf: Option<RawHeapSlice<u8>>,
-    data_base: *mut u8,
     enable_submit: Arc<AtomicBool>,
     device_dead: Arc<AtomicBool>,
     on_data: DataCallback,
@@ -434,7 +519,7 @@ impl WorkerState {
         }
 
         if self.enable_submit.load(Ordering::Acquire) && !cancelled {
-            let slot_offset = idx * self.num_packets * self.packet_size;
+            let urb_buf_base = urbs[idx].buf_ptr();
             let descs_base = urbs[idx].iso_descs_ptr().cast_const();
             let num_packets = urbs[idx].num_packets;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -450,13 +535,14 @@ impl WorkerState {
                     let actual = usize::try_from(desc.actual_length)
                         .unwrap_or(0)
                         .min(self.packet_size);
-                    let start = slot_offset + pkt_idx * self.packet_size;
                     // SAFETY: `urbs[idx]` has been reaped (`in_flight[idx] == false`), so the
-                    // kernel will not write `[start..start + actual]` until resubmission. Using
-                    // `data_base` avoids creating a `&[u8]` borrow overlapping sibling URBs.
+                    // kernel will not write its independent `UrbBuffer` until resubmission.
                     // Forward `actual == 0` verbatim for stream resync.
                     let slice = unsafe {
-                        std::slice::from_raw_parts(self.data_base.add(start).cast_const(), actual)
+                        std::slice::from_raw_parts(
+                            urb_buf_base.add(pkt_idx * self.packet_size).cast_const(),
+                            actual,
+                        )
                     };
                     batch[count] = slice;
                     count += 1;
@@ -589,8 +675,9 @@ impl WorkerState {
 impl Drop for WorkerState {
     fn drop(&mut self) {
         if self.cancel.any_in_flight() {
-            // Never free active kernel URBs or `data_buf` while `ir_fd` may remain open in
-            // `NusbHandleTransport`; leak active backing allocations instead of kernel UAF.
+            // Never free or unmap active kernel URBs / DMA buffers while `ir_fd` may remain open
+            // in `NusbHandleTransport`; leak only still-in-flight URBs (plus their `UrbBuffer`s)
+            // while releasing all retired URBs cleanly.
             if let Some(urbs) = self.urbs.take() {
                 for (idx, urb) in urbs.into_iter().enumerate() {
                     if self.cancel.in_flight[idx].load(Ordering::Acquire) {
@@ -598,14 +685,11 @@ impl Drop for WorkerState {
                     }
                 }
             }
-            if let Some(data_buf) = self.data_buf.take() {
-                data_buf.leak();
-            }
         }
     }
 }
 
-// SAFETY: Raw pointers inside `OwnedIsoUrb` and `data_base` refer strictly to `RawHeapSlice`
+// SAFETY: Raw pointers inside `OwnedIsoUrb` refer strictly to `RawHeapSlice` / `UrbBuffer`
 // allocations owned inside `WorkerState`, never moved/retagged while submitted.
 unsafe impl Send for WorkerState {}
 
@@ -633,7 +717,7 @@ impl NusbIsoPool {
         let xfer_bytes = num_packets
             .checked_mul(packet_size)
             .ok_or(Freenect2Error::Usb(UsbError::InvalidParam))?;
-        let total_buf_len = num_transfers
+        let _ = num_transfers
             .checked_mul(xfer_bytes)
             .ok_or(Freenect2Error::Usb(UsbError::InvalidParam))?;
         let xfer_len_i32 =
@@ -641,19 +725,18 @@ impl NusbIsoPool {
         let packet_len_u32 =
             u32::try_from(packet_size).map_err(|_| Freenect2Error::Usb(UsbError::InvalidParam))?;
 
-        let data_buf = RawHeapSlice::from_boxed_slice(vec![0_u8; total_buf_len].into_boxed_slice());
-        // Derive base pointer once before the loop so sibling URBs share one raw provenance.
-        let data_base = data_buf.as_mut_ptr();
         let mut urbs = Vec::with_capacity(num_transfers);
         let mut urb_ptrs = Vec::with_capacity(num_transfers);
+        let mut try_mmap = true;
         for idx in 0..num_transfers {
-            // SAFETY: `data_buf` has `num_transfers * xfer_bytes` bytes and is owned via
-            // `RawHeapSlice` without retagging for the lifetime of `WorkerState`.
-            let buf_ptr = unsafe { data_base.add(idx * xfer_bytes) };
+            let (data_buf, used_mmap) = UrbBuffer::allocate(&*ir_fd, xfer_bytes, try_mmap);
+            if !used_mmap {
+                try_mmap = false;
+            }
             let urb = OwnedIsoUrb::new(
                 idx,
                 endpoint,
-                buf_ptr,
+                data_buf,
                 xfer_len_i32,
                 num_packets,
                 packet_len_u32,
@@ -677,12 +760,9 @@ impl NusbIsoPool {
 
         let worker_state = WorkerState {
             cancel: Arc::clone(&cancel),
-            num_packets,
             packet_size,
             packet_len_u32,
             urbs: Some(urbs),
-            data_buf: Some(data_buf),
-            data_base,
             enable_submit: Arc::clone(&enable_submit),
             device_dead: Arc::clone(&device_dead),
             on_data: Box::new(on_data),
@@ -842,8 +922,8 @@ mod tests {
             assert_eq!(size_of::<UsbfsUrbHeader>(), 44);
         }
 
-        let mut buf = [0_u8; 4096];
-        let urb = OwnedIsoUrb::new(3, 0x84, buf.as_mut_ptr(), 4096, 8, 512)?;
+        let data_buf = UrbBuffer::from_heap(vec![0_u8; 4096].into_boxed_slice());
+        let urb = OwnedIsoUrb::new(3, 0x84, data_buf, 4096, 8, 512)?;
         assert_eq!(urb.iso_descs().len(), 8);
         assert_eq!(urb.iso_descs()[0].length, 512);
         assert_eq!(unsafe { &*urb.as_mut_ptr() }.usercontext.addr(), 3);
@@ -853,22 +933,19 @@ mod tests {
     #[test]
     fn owned_iso_urb_preserves_sibling_raw_provenance_across_moves_and_reset()
     -> Result<(), Box<dyn std::error::Error>> {
-        let data_buf = RawHeapSlice::from_boxed_slice(vec![0_u8; 2 * 4096].into_boxed_slice());
-        let data_base = data_buf.as_mut_ptr();
         let mut urbs = Vec::with_capacity(2);
         let mut cached_ptrs = Vec::with_capacity(2);
         for idx in 0..2 {
-            // SAFETY: `data_buf` holds `2 * 4096` bytes and stays pinned in `RawHeapSlice`.
-            let buf_ptr = unsafe { data_base.add(idx * 4096) };
-            let urb = OwnedIsoUrb::new(idx, 0x84, buf_ptr, 4096, 8, 512)?;
+            let data_buf = UrbBuffer::from_heap(vec![0_u8; 4096].into_boxed_slice());
+            let urb = OwnedIsoUrb::new(idx, 0x84, data_buf, 4096, 8, 512)?;
             cached_ptrs.push(UrbPtr(urb.as_mut_ptr()));
             urbs.push(urb);
         }
 
-        // Moving `urbs` and `data_buf` into a tuple (mirroring `WorkerState`) must not
-        // invalidate `cached_ptrs` or `hdr.buffer` under Stacked/Tree Borrows.
-        let moved = (urbs, data_buf);
-        for (idx, urb) in moved.0.iter().enumerate() {
+        // Moving `urbs` (mirroring `WorkerState`) must not invalidate `cached_ptrs` or
+        // `hdr.buffer` under Stacked/Tree Borrows.
+        let moved = urbs;
+        for (idx, urb) in moved.iter().enumerate() {
             let hdr_ptr = cached_ptrs[idx].0;
             // SAFETY: Simulating kernel writeback + worker reset through raw pointers only.
             unsafe {
@@ -891,6 +968,7 @@ mod tests {
                     idx
                 );
                 let buf = std::ptr::addr_of!((*hdr_ptr).buffer).read();
+                assert_eq!(buf, urb.buf_ptr());
                 buf.write(u8::try_from(idx + 1).unwrap_or(0));
                 assert_eq!(buf.read(), u8::try_from(idx + 1).unwrap_or(0));
             }
@@ -899,6 +977,37 @@ mod tests {
                 assert_eq!(desc.actual_length, 0);
                 assert_eq!(desc.status, 0);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn urb_buffer_falls_back_to_heap_on_unmappable_fd_and_drops_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Heap path runs under Miri (Stacked & Tree Borrows + Strict Provenance) without OS syscalls.
+        let (heap_direct, used_mmap_disabled) = UrbBuffer::allocate(std::io::stdin(), 4096, false);
+        assert!(!used_mmap_disabled);
+        assert!(!heap_direct.is_mmap());
+        // SAFETY: `heap_direct` owns a 4096-byte heap allocation.
+        unsafe {
+            heap_direct.as_mut_ptr().write(0xA5);
+            assert_eq!(heap_direct.as_mut_ptr().read(), 0xA5);
+        }
+        drop(heap_direct);
+
+        // Live OS `mmap` fallback probe uses `open("/dev/null")` + `mmap(2)`, skipped under Miri isolation.
+        #[cfg(not(miri))]
+        {
+            let dev_null = std::fs::File::open("/dev/null")?;
+            let (buf, used_mmap) = UrbBuffer::allocate(&dev_null, 4096, true);
+            assert!(!used_mmap);
+            assert!(!buf.is_mmap());
+            // SAFETY: `buf` owns a 4096-byte heap allocation.
+            unsafe {
+                buf.as_mut_ptr().write(0x5A);
+                assert_eq!(buf.as_mut_ptr().read(), 0x5A);
+            }
+            drop(buf);
         }
         Ok(())
     }

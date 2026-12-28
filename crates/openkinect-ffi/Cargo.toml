@@ -11,7 +11,7 @@ keywords = ["kinect", "openkinect", "ffi", "c-api", "depth"]
 categories = ["api-bindings", "hardware-support"]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["v1", "v2", "rusb", "nusb", "wgpu"]
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
@@ -23,9 +23,10 @@ v2 = ["openkinect/v2"]
 rusb = ["openkinect/rusb"]
 nusb = ["openkinect/nusb"]
 wgpu = ["openkinect/wgpu"]
+turbojpeg = ["openkinect/turbojpeg"]
 
 [dependencies]
-openkinect = { version = "0.1.1", path = "../openkinect", default-features = false }
+openkinect = { version = "0.2.0", path = "../openkinect", default-features = false }
 
 [lints]
 workspace = true

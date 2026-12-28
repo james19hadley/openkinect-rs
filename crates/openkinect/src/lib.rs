@@ -1,4 +1,4 @@
-//! Unified pure-Rust facade over Kinect v1 (`freenect`) and Kinect v2 (`freenect2`).
+//! Unified zero-copy pure-Rust facade over Kinect v1 (`freenect`) and Kinect v2 (`freenect2`).
 
 #![forbid(unsafe_code)]
 
@@ -21,8 +21,8 @@ pub use source::{
     MockDepthSource, MockFrame, MockIrBuffer,
 };
 pub use types::{
-    ColorFrame, ColorPixels, DepthComputeMode, DepthFrame, DepthIntrinsics, DepthPixels,
-    DepthSourceOptions, FrameDimensions, FrameTimestamp, IrPixels, SensorGeneration,
+    ColorFormat, ColorFrame, ColorPixels, DepthComputeMode, DepthFrame, DepthIntrinsics,
+    DepthPixels, DepthSourceOptions, FrameDimensions, FrameTimestamp, IrPixels, SensorGeneration,
     SensorMetadata, UsbDriverBackend, host_monotonic_ns,
 };
 #[cfg(all(feature = "v1", any(feature = "rusb", feature = "nusb")))]

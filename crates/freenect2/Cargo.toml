@@ -11,24 +11,27 @@ keywords = ["kinect", "openkinect", "freenect2", "depth", "wgpu"]
 categories = ["hardware-support", "multimedia::video"]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["rusb", "nusb", "wgpu"]
 
 [features]
 default = ["rusb"]
 rusb = ["dep:rusb"]
 nusb = ["dep:nusb", "dep:linux-raw-sys", "dep:rustix"]
 wgpu = ["dep:wgpu"]
+turbojpeg = ["dep:turbojpeg"]
 
 [dependencies]
 nusb = { version = "0.2", optional = true }
+pulp = { version = "0.22", features = ["x86-v4"] }
 rusb = { version = "0.9", optional = true }
 thiserror = "2"
+turbojpeg = { version = "0.5.4", optional = true, default-features = false, features = ["pkg-config"] }
 wgpu = { version = "31", optional = true, default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }
 zune-jpeg = "0.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = { version = "0.12", optional = true, default-features = false, features = ["ioctl"] }
-rustix = { version = "1.1", optional = true, features = ["event", "fs"] }
+rustix = { version = "1.1", optional = true, features = ["event", "fs", "mm"] }
 
 [lints]
 workspace = true

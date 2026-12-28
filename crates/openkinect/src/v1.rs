@@ -304,12 +304,12 @@ impl DepthSource for V1KinectSource {
     }
 
     fn clear_depth_callback(&mut self) {
-        self.dev.set_depth_callback(|_, _| {});
+        self.dev.clear_depth_callback();
     }
 
     fn clear_color_callback(&mut self) {
         if self.metadata.color_dimensions.is_some() {
-            self.dev.set_video_callback(|_, _| {});
+            self.dev.clear_video_callback();
         }
     }
 }

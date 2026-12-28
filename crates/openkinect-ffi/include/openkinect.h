@@ -60,6 +60,7 @@ typedef uint32_t OkColorFormat;
 #define OK_COLOR_RGB24 1u
 #define OK_COLOR_BGRX32 2u
 #define OK_COLOR_RAW 3u
+#define OK_COLOR_RGBA8 4u
 
 /** Opaque handle owning an open or mock Kinect `DepthSource`. */
 typedef struct OkSource OkSource;
@@ -94,7 +95,12 @@ typedef struct OkOptions {
     uint8_t v1_registered_depth;
     uint8_t v2_undistort_depth;
     uint8_t v2_register_color_to_depth;
-    uint8_t reserved;
+    /**
+     * Preferred Kinect v2 color output format:
+     * `0` or `OK_COLOR_BGRX32` (2) = `BGRX32`, `OK_COLOR_RGBA8` (4) = `RGBA8`.
+     * Other values return `OK_STATUS_INVALID_ARGUMENT`. Ignored by Kinect v1.
+     */
+    uint8_t v2_color_format;
     float min_depth_mm;
     float max_depth_mm;
 } OkOptions;
@@ -342,7 +348,7 @@ OkStatus ok_source_stop(OkSource* source);
 int32_t ok_source_is_streaming(const OkSource* source);
 
 /**
- * Pumps driver events (`timeout_ms < 0` means non-blocking `None`, `>= 0` waits up to
+ * Pumps driver events (`timeout_ms <= 0` is non-blocking; `timeout_ms > 0` waits up to
  * `timeout_ms` milliseconds).
  */
 OkStatus ok_source_poll_events(OkSource* source, int32_t timeout_ms);

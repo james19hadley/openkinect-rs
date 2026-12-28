@@ -11,7 +11,7 @@ keywords = ["kinect", "openkinect", "depth", "usb", "hardware"]
 categories = ["hardware-support", "multimedia::video"]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["v1", "v2", "rusb", "nusb", "wgpu"]
 
 [features]
 default = ["v1", "v2", "rusb"]
@@ -20,10 +20,12 @@ v2 = ["dep:freenect2"]
 rusb = ["freenect?/rusb", "freenect2?/rusb"]
 nusb = ["freenect?/nusb", "freenect2?/nusb"]
 wgpu = ["freenect2?/wgpu"]
+turbojpeg = ["freenect2?/turbojpeg"]
 
 [dependencies]
-freenect = { version = "0.1.1", path = "../freenect", optional = true, default-features = false }
-freenect2 = { version = "0.1.1", path = "../freenect2", optional = true, default-features = false }
+freenect = { version = "0.2.0", path = "../freenect", optional = true, default-features = false }
+freenect2 = { version = "0.2.0", path = "../freenect2", optional = true, default-features = false }
+pulp = { version = "0.22", features = ["x86-v4"] }
 thiserror = "2"
 
 [lints]

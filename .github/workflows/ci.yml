@@ -2,9 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [master, main]
   pull_request:
-  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,7 +13,7 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -24,9 +23,9 @@ jobs:
     name: Clippy & Rustdoc (Feature Matrix)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - name: Install libusb development headers
-        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config
+      - uses: actions/checkout@v4
+      - name: Install libusb and libturbojpeg development headers
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev libturbojpeg0-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -47,10 +46,11 @@ jobs:
           cargo clippy -p freenect2 --all-targets --no-default-features -- -D warnings
           cargo clippy -p freenect2 --all-targets --no-default-features --features nusb -- -D warnings
           cargo clippy -p freenect2 --all-targets --no-default-features --features wgpu -- -D warnings
+          cargo clippy -p freenect2 --all-targets --no-default-features --features turbojpeg -- -D warnings
 
       - name: Clippy openkinect full feature matrix
         run: |
-          for features in "" "v1" "v2" "v1,v2" "v2,wgpu" "rusb" "nusb" "v1,rusb" "v1,nusb" "v2,rusb" "v2,nusb" "v2,nusb,wgpu"; do
+          for features in "" "v1" "v2" "v1,v2" "v2,wgpu" "rusb" "nusb" "v1,rusb" "v1,nusb" "v2,rusb" "v2,nusb" "v2,nusb,wgpu" "v2,nusb,wgpu,turbojpeg"; do
             echo "=== openkinect features: '${features}' ==="
             if [ -z "${features}" ]; then
               cargo clippy -p openkinect --all-targets --no-default-features -- -D warnings
@@ -61,7 +61,7 @@ jobs:
 
       - name: Clippy openkinect-ffi feature matrix
         run: |
-          for features in "" "v1" "v2" "v1,nusb" "v2,nusb,wgpu"; do
+          for features in "" "v1" "v2" "v1,nusb" "v2,nusb,wgpu" "v2,nusb,wgpu,turbojpeg"; do
             echo "=== openkinect-ffi features: '${features}' ==="
             if [ -z "${features}" ]; then
               cargo clippy -p openkinect-ffi --all-targets --no-default-features -- -D warnings
@@ -79,7 +79,7 @@ jobs:
     name: FFI C11/C++20 CMake, pkg-config & ASan/UBSan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
       - name: Install build tools, libusb, and Clang
         run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config cmake clang
       - uses: dtolnay/rust-toolchain@stable
@@ -112,7 +112,7 @@ jobs:
 
             "${CXX}" -std=c++20 -O1 -g -Wall -Wextra -Werror -pedantic \
               -fsanitize=address,undefined -fno-omit-frame-pointer \
-              -I"${INC_DIR}" crates/openkinect-ffi/tests/cpp20_smoke.cpp \
+              -I"${INC_DIR}" crates/openkinect-ffi/tests/cpp20_replay.cpp \
               -L"${LIB_DIR}" -Wl,-rpath,"${LIB_DIR}" -lopenkinect_ffi \
               -o "build-ffi/cpp20_san_${CXX}"
             "./build-ffi/cpp20_san_${CXX}"
@@ -122,7 +122,7 @@ jobs:
     name: Miri (Stacked & Tree Borrows, Strict Provenance)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
@@ -131,15 +131,16 @@ jobs:
       - name: Miri openkinect-ffi (Stacked & Tree Borrows)
         run: |
           MIRIFLAGS="-Zmiri-strict-provenance" \
-            cargo miri test -p openkinect-ffi --no-default-features --test ffi_smoke -- --skip c_and_cpp20
+            cargo miri test -p openkinect-ffi --no-default-features --test ffi_smoke -- --skip c_and_cpp20 --skip cdump
           MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance" \
-            cargo miri test -p openkinect-ffi --no-default-features --test ffi_smoke -- --skip c_and_cpp20
+            cargo miri test -p openkinect-ffi --no-default-features --test ffi_smoke -- --skip c_and_cpp20 --skip cdump
 
-      - name: Miri USB URB provenance & openkinect core
+      - name: Miri USB URB provenance, worker pool & openkinect core
         run: |
           for flags in "-Zmiri-strict-provenance" "-Zmiri-tree-borrows -Zmiri-strict-provenance"; do
             MIRIFLAGS="${flags}" cargo miri test -p freenect --no-default-features --features nusb --lib usb::nusb_iso
             MIRIFLAGS="${flags}" cargo miri test -p freenect2 --no-default-features --features nusb --lib usb::nusb_iso
+            MIRIFLAGS="${flags}" cargo miri test -p freenect2 --no-default-features --lib pool::
           done
           MIRIFLAGS="-Zmiri-strict-provenance" \
             cargo miri test -p openkinect --no-default-features --lib -- --skip all_rounding_boundaries
@@ -148,9 +149,9 @@ jobs:
     name: Offline Test Suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - name: Install libusb development headers and Mesa Vulkan software ICD
-        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config mesa-vulkan-drivers
+      - uses: actions/checkout@v4
+      - name: Install libusb, libturbojpeg, and Mesa Vulkan software ICD
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev libturbojpeg0-dev pkg-config mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -160,10 +161,32 @@ jobs:
           cargo test --workspace --no-default-features
           OPENKINECT_REQUIRE_GPU=1 cargo test --workspace --all-features
 
-      - name: Test openkinect feature subsets
+      - name: Test feature subsets (nusb, wgpu, turbojpeg)
         run: |
+          cargo test -p freenect2 --no-default-features --features turbojpeg
           cargo test -p openkinect --no-default-features --features v1,nusb
           cargo test -p openkinect --no-default-features --features v2,nusb,wgpu
+          OPENKINECT_REQUIRE_GPU=1 cargo test -p openkinect --no-default-features --features v2,nusb,wgpu,turbojpeg
+
+  package-dry-run:
+    name: Crates.io Packaging Dry-Run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libusb development headers
+        run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Audit packaged file lists
+        run: |
+          for pkg in freenect freenect2 openkinect openkinect-ffi; do
+            echo "=== cargo package --list -p ${pkg} ==="
+            cargo package -p "${pkg}" --list --locked
+          done
+
+      - name: Dry-run workspace publish
+        run: cargo publish --workspace --dry-run --locked
 
   cross-os-check:
     name: Cross-OS Check (${{ matrix.os }})
@@ -173,7 +196,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
       - name: Install libusb (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libusb-1.0-0-dev pkg-config

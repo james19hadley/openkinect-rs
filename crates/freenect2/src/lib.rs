@@ -5,6 +5,7 @@
 pub mod calibration;
 pub mod depth_packet_stream_parser;
 pub mod error;
+pub(crate) mod pool;
 pub mod protocol;
 pub mod registration;
 #[cfg(feature = "wgpu")]
@@ -46,7 +47,10 @@ pub use registration::{
 };
 #[cfg(feature = "wgpu")]
 pub use registration_wgpu::WgpuRegistration;
-pub use rgb::{RgbPacketProcessor, decode_rgb_jpeg_into};
+pub use rgb::{
+    RgbOutputFormat, RgbPacketProcessor, active_jpeg_backend, decode_rgb_jpeg_into,
+    decode_rgb_jpeg_into_format, decode_rgb_jpeg_rgba_into,
+};
 pub use rgb_packet_stream_parser::{
     RGB_PACKET_FOOTER_SIZE, RGB_PACKET_MAGIC_9999, RGB_PACKET_MAGIC_BBBB,
     RGB_PACKET_MIN_TOTAL_SIZE, RGB_RAW_PACKET_HEADER_SIZE, RGB_STREAM_BUFFER_CAPACITY,
@@ -68,9 +72,12 @@ pub use types::{
     IrCameraParams, LedSettings, PID_KINECT2, PID_KINECT2_PREVIEW, RGB_COEFF_TABLE_COLS,
     RGB_COEFF_TABLE_ROWS, RGB_COEFF_TABLE1_LEN, RGB_COEFF_TABLE2_LEN, VID_MICROSOFT,
 };
+#[cfg(feature = "wgpu")]
+pub use usb::WgpuDepthOutputMode;
 pub use usb::{
-    ColorFrame, CommandTransaction, DepthFrame, DepthProcessorBackend, DeviceCalibration,
-    DeviceController, DeviceState, Kinect2DeviceInfo, StreamStats, TransferPoolConfig, UsbControl,
+    ColorFrame, ColorFrameSwap, CommandTransaction, DepthFrame, DepthFrameSwap,
+    DepthProcessorBackend, DeviceCalibration, DeviceController, DeviceState, Kinect2DeviceInfo,
+    PacketDropPolicy, StreamStats, TransferPoolConfig, UsbControl,
 };
 #[cfg(any(feature = "rusb", feature = "nusb"))]
 pub use usb::{Freenect2Context, Freenect2Device, UsbBackend};

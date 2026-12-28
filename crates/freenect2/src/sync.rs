@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::types::{COLOR_FRAME_BYTES, DEPTH_PIXELS};
 #[cfg(any(feature = "rusb", feature = "nusb"))]
 use crate::usb::Freenect2Device;
+use crate::usb::device::{ColorFrameSwap, DepthFrameSwap};
 use crate::usb::{ColorFrame, DepthFrame};
 
 /// Pre-allocated paired Kinect v2 Depth + IR + Color frame buffers populated by
@@ -138,17 +139,19 @@ struct ColorStaging {
 struct SyncShared {
     max_sync_delta: Option<u32>,
     stopped: AtomicBool,
-    depth_staging: Mutex<DepthStaging>,
-    color_staging: Mutex<ColorStaging>,
+    depth_staging: Mutex<Option<DepthStaging>>,
+    color_staging: Mutex<Option<ColorStaging>>,
     slots: Mutex<SyncSlots>,
     cv: Condvar,
 }
 
 /// Zero-allocation synchronized Depth + Color frame coordinator (`SyncMultiFrameListener` equivalent).
 ///
-/// Captures the latest depth (+ IR) and color frames into dedicated per-stream staging buffers
-/// outside the shared synchronization lock, then publishes them via `O(1)` buffer swaps into the
-/// shared slot and into caller buffers in [`Self::wait_for_new_frame`].
+/// When attached to a [`Freenect2Device`] via [`Self::attach`] (or driven via
+/// [`Self::on_depth_swap`] / [`Self::on_color_swap`]), publishes depth, IR, and color buffers in
+/// `O(1)` via `std::mem::swap` with zero pixel copies and zero staging-buffer memory overhead.
+/// Borrowing callers ([`Self::on_depth`] / [`Self::on_color`]) lazily allocate dedicated per-stream
+/// staging buffers outside the shared synchronization lock and publish via `O(1)` swaps.
 #[derive(Clone)]
 pub struct SyncMultiFrameReceiver {
     shared: Arc<SyncShared>,
@@ -170,30 +173,89 @@ impl SyncMultiFrameReceiver {
             shared: Arc::new(SyncShared {
                 max_sync_delta,
                 stopped: AtomicBool::new(false),
-                depth_staging: Mutex::new(DepthStaging {
-                    ir: vec![0.0_f32; DEPTH_PIXELS],
-                    depth: vec![0.0_f32; DEPTH_PIXELS],
-                }),
-                color_staging: Mutex::new(ColorStaging {
-                    bgrx: vec![0_u8; COLOR_FRAME_BYTES],
-                }),
+                depth_staging: Mutex::new(None),
+                color_staging: Mutex::new(None),
                 slots: Mutex::new(SyncSlots::new()),
                 cv: Condvar::new(),
             }),
         }
     }
 
-    /// Attach both depth and color callbacks on a [`Freenect2Device`] before calling
-    /// [`Freenect2Device::start`].
+    /// Attach zero-copy `O(1)` buffer-swap depth and color callbacks on a [`Freenect2Device`]
+    /// before calling [`Freenect2Device::start`].
     #[cfg(any(feature = "rusb", feature = "nusb"))]
     pub fn attach(&self, dev: &mut Freenect2Device) {
         let d = self.clone();
-        dev.set_depth_callback(move |frame| d.on_depth(frame));
+        dev.set_depth_swap_callback(move |frame| d.on_depth_swap(frame));
         let c = self.clone();
-        dev.set_color_callback(move |frame| c.on_color(frame));
+        dev.set_color_swap_callback(move |frame| c.on_color_swap(frame));
     }
 
-    /// Push a [`DepthFrame`] directly into the synchronized slot (zero allocations).
+    /// Publish a [`DepthFrameSwap`] into the synchronized slot via `O(1)` pointer swaps
+    /// (zero allocations and zero `1.74 MiB` pixel copies).
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn on_depth_swap(&self, frame: DepthFrameSwap<'_>) {
+        if frame.depth.len() != DEPTH_PIXELS
+            || frame.ir.len() != DEPTH_PIXELS
+            || self.shared.stopped.load(Ordering::Acquire)
+        {
+            return;
+        }
+
+        let should_notify = {
+            let mut guard = self
+                .shared
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.stopped {
+                return;
+            }
+            std::mem::swap(&mut guard.depth, frame.depth);
+            std::mem::swap(&mut guard.ir, frame.ir);
+            guard.depth_sequence = frame.sequence;
+            guard.depth_timestamp = frame.timestamp;
+            guard.has_depth = true;
+            guard.pair_ready(self.shared.max_sync_delta)
+        };
+        if should_notify {
+            self.shared.cv.notify_one();
+        }
+    }
+
+    /// Publish a [`ColorFrameSwap`] into the synchronized slot via an `O(1)` pointer swap
+    /// (zero allocations and zero `8.29 MiB` pixel copies).
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn on_color_swap(&self, frame: ColorFrameSwap<'_>) {
+        if frame.pixels.len() != COLOR_FRAME_BYTES || self.shared.stopped.load(Ordering::Acquire) {
+            return;
+        }
+
+        let should_notify = {
+            let mut guard = self
+                .shared
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.stopped {
+                return;
+            }
+            std::mem::swap(&mut guard.bgrx, frame.pixels);
+            guard.color_sequence = frame.sequence;
+            guard.color_timestamp = frame.timestamp;
+            guard.color_exposure = frame.exposure;
+            guard.color_gain = frame.gain;
+            guard.color_gamma = frame.gamma;
+            guard.has_color = true;
+            guard.pair_ready(self.shared.max_sync_delta)
+        };
+        if should_notify {
+            self.shared.cv.notify_one();
+        }
+    }
+
+    /// Push a [`DepthFrame`] directly into the synchronized slot (zero per-frame allocations after
+    /// lazy staging initialization).
     ///
     /// Copies frame pixels into the dedicated depth staging buffer before taking the shared
     /// `slots` lock for an `O(1)` swap so concurrent color/consumer threads never block on
@@ -207,11 +269,15 @@ impl SyncMultiFrameReceiver {
         }
 
         let should_notify = {
-            let mut staging = self
+            let mut staging_guard = self
                 .shared
                 .depth_staging
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let staging = staging_guard.get_or_insert_with(|| DepthStaging {
+                ir: vec![0.0_f32; DEPTH_PIXELS],
+                depth: vec![0.0_f32; DEPTH_PIXELS],
+            });
             staging.depth.copy_from_slice(frame.depth);
             staging.ir.copy_from_slice(frame.ir);
 
@@ -235,7 +301,8 @@ impl SyncMultiFrameReceiver {
         }
     }
 
-    /// Push a [`ColorFrame`] directly into the synchronized slot (zero allocations).
+    /// Push a [`ColorFrame`] directly into the synchronized slot (zero per-frame allocations after
+    /// lazy staging initialization).
     ///
     /// Copies the `8.29 MiB` `BGRX` frame into the dedicated color staging buffer before taking
     /// the shared `slots` lock for an `O(1)` swap so concurrent depth/consumer threads never
@@ -246,11 +313,14 @@ impl SyncMultiFrameReceiver {
         }
 
         let should_notify = {
-            let mut staging = self
+            let mut staging_guard = self
                 .shared
                 .color_staging
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let staging = staging_guard.get_or_insert_with(|| ColorStaging {
+                bgrx: vec![0_u8; COLOR_FRAME_BYTES],
+            });
             staging.bgrx.copy_from_slice(frame.bgrx);
 
             let mut guard = self
@@ -515,5 +585,69 @@ mod tests {
         });
         assert!(!rx.wait_for_new_frame(Duration::MAX, &mut out));
         assert!(stopper.join().is_ok());
+    }
+
+    #[test]
+    fn sync_receiver_zero_copy_swap_transfers_pointers_without_staging_alloc() {
+        use crate::rgb::RgbOutputFormat;
+
+        let rx = SyncMultiFrameReceiver::with_max_sync_delta(Some(10));
+        let mut out = SyncedFramePair::new();
+
+        let mut ir = vec![3.0_f32; DEPTH_PIXELS];
+        let mut depth = vec![1800.0_f32; DEPTH_PIXELS];
+        let mut pixels = vec![0x99_u8; COLOR_FRAME_BYTES];
+        let ir_ptr = ir.as_ptr();
+        let depth_ptr = depth.as_ptr();
+        let pixels_ptr = pixels.as_ptr();
+
+        rx.on_depth_swap(DepthFrameSwap {
+            sequence: 7,
+            timestamp: 500,
+            ir: &mut ir,
+            depth: &mut depth,
+            color_depth_map: None,
+        });
+        rx.on_color_swap(ColorFrameSwap {
+            sequence: 8,
+            timestamp: 505,
+            exposure: 16.0,
+            gain: 1.5,
+            gamma: 2.2,
+            format: RgbOutputFormat::Bgrx,
+            pixels: &mut pixels,
+        });
+
+        // Swap path must never lazily allocate the borrowing staging buffers.
+        assert!(
+            rx.shared
+                .depth_staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        assert!(
+            rx.shared
+                .color_staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        // Producers immediately received replacement pre-sized buffers via pointer swap.
+        assert_ne!(ir.as_ptr(), ir_ptr);
+        assert_ne!(depth.as_ptr(), depth_ptr);
+        assert_ne!(pixels.as_ptr(), pixels_ptr);
+        assert_eq!(ir.len(), DEPTH_PIXELS);
+        assert_eq!(depth.len(), DEPTH_PIXELS);
+        assert_eq!(pixels.len(), COLOR_FRAME_BYTES);
+
+        assert!(rx.wait_for_new_frame(Duration::ZERO, &mut out));
+        assert_eq!(out.depth_sequence, 7);
+        assert_eq!(out.color_sequence, 8);
+        assert_eq!(out.ir.as_ptr(), ir_ptr);
+        assert_eq!(out.depth.as_ptr(), depth_ptr);
+        assert_eq!(out.bgrx.as_ptr(), pixels_ptr);
+        assert!((out.depth[0] - 1800.0).abs() < 1e-6);
+        assert_eq!(out.bgrx[0], 0x99);
     }
 }

@@ -6,7 +6,8 @@
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -515,8 +516,55 @@ impl BulkTransport for NusbHandleTransport {
     }
 }
 
+/// Safe wake signal bridging `nusb::Endpoint::poll_next_complete` notifications and explicit
+/// shutdown wakeups from `NusbBulkPool::disable_and_cancel`.
+struct BulkWakeSignal {
+    notified: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl BulkWakeSignal {
+    const fn new() -> Self {
+        Self {
+            notified: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        let mut notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*notified {
+            *notified = true;
+            self.cv.notify_one();
+        }
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let mut notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*notified {
+            let (next, _) = self
+                .cv
+                .wait_timeout(notified, timeout)
+                .unwrap_or_else(PoisonError::into_inner);
+            notified = next;
+        }
+        *notified = false;
+    }
+}
+
+impl Wake for BulkWakeSignal {
+    fn wake(self: Arc<Self>) {
+        self.signal();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.signal();
+    }
+}
+
 struct BulkWorkerState {
-    ep: Endpoint<Bulk, In>,
+    ep: Arc<Mutex<Endpoint<Bulk, In>>>,
+    wake: Arc<BulkWakeSignal>,
     req_len: usize,
     buffers: Vec<nusb::transfer::Buffer>,
     enable_submit: Arc<AtomicBool>,
@@ -526,14 +574,25 @@ struct BulkWorkerState {
 
 impl BulkWorkerState {
     fn run_until_stopped(&mut self) {
+        let waker = Waker::from(Arc::clone(&self.wake));
+        let mut cx = Context::from_waker(&waker);
         let mut consecutive_errors = 0_u32;
+
         while self.enable_submit.load(Ordering::Acquire)
             && !self.device_dead.load(Ordering::Acquire)
-            && self.ep.pending() > 0
         {
-            let Some(mut completion) = self.ep.wait_next_complete(NUSB_POLL_TIMEOUT) else {
+            let poll_res = {
+                let mut ep = self.ep.lock().unwrap_or_else(PoisonError::into_inner);
+                if ep.pending() == 0 {
+                    break;
+                }
+                ep.poll_next_complete(&mut cx)
+            };
+            let Poll::Ready(mut completion) = poll_res else {
+                self.wake.wait_timeout(NUSB_POLL_TIMEOUT);
                 continue;
             };
+
             let status = completion.status;
             let actual = completion.actual_len.min(completion.buffer.len());
             if let Err(err) = status {
@@ -568,7 +627,15 @@ impl BulkWorkerState {
             {
                 completion.buffer.clear();
                 completion.buffer.set_requested_len(self.req_len);
-                self.ep.submit(completion.buffer);
+                let mut ep = self.ep.lock().unwrap_or_else(PoisonError::into_inner);
+                if self.enable_submit.load(Ordering::Acquire)
+                    && !self.device_dead.load(Ordering::Acquire)
+                {
+                    ep.submit(completion.buffer);
+                } else {
+                    drop(ep);
+                    self.recycle_buffer(completion.buffer);
+                }
             } else {
                 self.recycle_buffer(completion.buffer);
             }
@@ -576,12 +643,15 @@ impl BulkWorkerState {
     }
 
     fn cancel_and_drain(&mut self) {
-        if self.ep.pending() > 0 {
-            self.ep.cancel_all();
+        let mut ep = self.ep.lock().unwrap_or_else(PoisonError::into_inner);
+        if ep.pending() > 0 {
+            ep.cancel_all();
         }
-        while self.ep.pending() > 0 {
-            if let Some(completion) = self.ep.wait_next_complete(Duration::from_secs(1)) {
-                self.recycle_buffer(completion.buffer);
+        while ep.pending() > 0 {
+            if let Some(mut completion) = ep.wait_next_complete(Duration::from_secs(1)) {
+                completion.buffer.clear();
+                completion.buffer.set_requested_len(self.req_len);
+                self.buffers.push(completion.buffer);
             } else {
                 break;
             }
@@ -599,6 +669,8 @@ impl BulkWorkerState {
 pub(crate) struct NusbBulkPool {
     enable_submit: Arc<AtomicBool>,
     device_dead: Arc<AtomicBool>,
+    ep: Arc<Mutex<Endpoint<Bulk, In>>>,
+    wake: Arc<BulkWakeSignal>,
     state: Arc<Mutex<Option<BulkWorkerState>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -630,8 +702,11 @@ impl NusbBulkPool {
 
         let enable_submit = Arc::new(AtomicBool::new(false));
         let device_dead = Arc::new(AtomicBool::new(false));
+        let ep_arc = Arc::new(Mutex::new(ep));
+        let wake = Arc::new(BulkWakeSignal::new());
         let worker_state = BulkWorkerState {
-            ep,
+            ep: Arc::clone(&ep_arc),
+            wake: Arc::clone(&wake),
             req_len,
             buffers,
             enable_submit: Arc::clone(&enable_submit),
@@ -642,6 +717,8 @@ impl NusbBulkPool {
         Ok(Self {
             enable_submit,
             device_dead,
+            ep: ep_arc,
+            wake,
             state: Arc::new(Mutex::new(Some(worker_state))),
             worker: None,
         })
@@ -669,14 +746,18 @@ impl NusbBulkPool {
             let Some(ws) = guard.as_mut() else {
                 return Err(Freenect2Error::Usb(UsbError::InvalidParam));
             };
+            let mut ep = self
+                .ep
+                .lock()
+                .map_err(|_| Freenect2Error::Usb(UsbError::Other("mutex poisoned".to_owned())))?;
             self.enable_submit.store(true, Ordering::Release);
             let req_len = ws.req_len;
             for mut buf in ws.buffers.drain(..) {
                 buf.clear();
                 buf.set_requested_len(req_len);
-                ws.ep.submit(buf);
+                ep.submit(buf);
             }
-            if ws.ep.pending() == 0 {
+            if ep.pending() == 0 {
                 self.enable_submit.store(false, Ordering::Release);
                 return Err(Freenect2Error::Usb(UsbError::InvalidParam));
             }
@@ -706,7 +787,16 @@ impl NusbBulkPool {
         if !self.is_enabled() && self.worker.is_none() {
             return;
         }
-        self.enable_submit.store(false, Ordering::Release);
+        // Cancel pending URBs and wake the worker BEFORE joining so stop never stalls for
+        // `NUSB_POLL_TIMEOUT` (20 ms) when the bulk stream is paused or idle.
+        {
+            let mut ep = self.ep.lock().unwrap_or_else(PoisonError::into_inner);
+            self.enable_submit.store(false, Ordering::Release);
+            if ep.pending() > 0 {
+                ep.cancel_all();
+            }
+        }
+        self.wake.signal();
         if let Some(join) = self.worker.take() {
             let _ = join.join();
         }
@@ -779,5 +869,28 @@ mod tests {
         assert_ne!(win_a, 0);
         assert_ne!(win_b, 0);
         assert_ne!(win_a, win_b);
+    }
+
+    #[test]
+    fn bulk_wake_signal_wakes_promptly_and_preserves_pre_signal() {
+        let sig = Arc::new(BulkWakeSignal::new());
+        // Pre-signaled wakeup must return immediately without sleeping.
+        sig.signal();
+        let t0 = std::time::Instant::now();
+        sig.wait_timeout(Duration::from_secs(2));
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Cross-thread wakeup via `Waker` interrupts a long wait promptly.
+        let sig_c = Arc::clone(&sig);
+        let waker = Waker::from(Arc::clone(&sig));
+        let handle = thread::spawn(move || {
+            let start = std::time::Instant::now();
+            sig_c.wait_timeout(Duration::from_secs(2));
+            start.elapsed()
+        });
+        thread::sleep(Duration::from_millis(5));
+        waker.wake_by_ref();
+        let elapsed = handle.join().ok().unwrap_or(Duration::from_secs(2));
+        assert!(elapsed < Duration::from_millis(500));
     }
 }
