@@ -646,7 +646,10 @@ fn fuzz_rgb_stream_parser_split_boundaries_wraparound_and_skip() {
     let mut rgb_proc = RgbPacketProcessor::new();
     let p_bad_jpg = build_rgb_packet(12, 12, &valid_jpeg, 0, 4, None, None);
     let res = parser.feed_into_processor(&p_bad_jpg, &mut rgb_proc);
-    assert!(matches!(res, Err(Freenect2Error::JpegDecode { .. })));
+    assert!(
+        matches!(res, Err(Freenect2Error::JpegDecode { .. })),
+        "expected JpegDecode error on bogus JPEG payload, got {res:?}"
+    );
 
     // 3,000-iteration mutated chunk campaign with split headers/footers.
     let mut rng = Xorshift64(0x9999_BBBB_1234_u64);
@@ -958,12 +961,20 @@ fn fuzz_synthetic_dri_1080p_jpegs_mutations_and_bgrx_rgba_consistency() {
     assert!(!proc_rgba.strict_mode());
     proc_rgba.set_strict_mode(true);
     assert_eq!(proc_rgba.output_format(), RgbOutputFormat::Rgba);
-    assert!(decode_rgb_jpeg_into_format(&dri50, &mut rgba, RgbOutputFormat::Rgba).is_ok());
-    assert!(proc_rgba.decode_into(&dri120, &mut rgba).is_ok());
+    let res_rgba = decode_rgb_jpeg_into_format(&dri50, &mut rgba, RgbOutputFormat::Rgba);
     assert!(
-        proc_rgba
-            .decode_into_format(&dri120, &mut bgrx, RgbOutputFormat::Bgrx)
-            .is_ok()
+        res_rgba.is_ok(),
+        "valid dri50 Rgba decode failed: {res_rgba:?}"
+    );
+    let res_proc = proc_rgba.decode_into(&dri120, &mut rgba);
+    assert!(
+        res_proc.is_ok(),
+        "valid dri120 proc decode failed: {res_proc:?}"
+    );
+    let res_bgrx = proc_rgba.decode_into_format(&dri120, &mut bgrx, RgbOutputFormat::Bgrx);
+    assert!(
+        res_bgrx.is_ok(),
+        "valid dri120 Bgrx decode failed: {res_bgrx:?}"
     );
     let mut short_out = vec![0_u8; 64];
     assert!(matches!(

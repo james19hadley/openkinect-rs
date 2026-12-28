@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "turbojpeg")]
+use std::cell::RefCell;
+#[cfg(any(not(feature = "turbojpeg"), test))]
 use std::sync::{Mutex, PoisonError};
 
 #[cfg(any(not(feature = "turbojpeg"), test))]
@@ -184,10 +187,13 @@ const fn turbojpeg_pixel_format(format: RgbOutputFormat) -> turbojpeg::PixelForm
 }
 
 #[cfg(feature = "turbojpeg")]
-static TURBOJPEG_POOL: Mutex<Vec<turbojpeg::Decompressor>> = Mutex::new(Vec::new());
+thread_local! {
+    static TURBOJPEG_LOCAL: RefCell<Option<turbojpeg::Decompressor>> = const { RefCell::new(None) };
+}
 
-/// RAII checkout of a reusable `turbojpeg::Decompressor` handle so 30 FPS decoding performs
-/// zero per-frame `tj3Init` / `tj3Destroy` allocations.
+/// RAII checkout of a thread-local reusable `turbojpeg::Decompressor` handle so 30 FPS decoding
+/// performs zero per-frame `tjInitDecompress` / `tjDestroy` allocations without migrating
+/// `tjhandle` instances across threads.
 #[cfg(feature = "turbojpeg")]
 struct TurboDecompressorGuard {
     decompressor: Option<turbojpeg::Decompressor>,
@@ -197,12 +203,10 @@ struct TurboDecompressorGuard {
 #[cfg(feature = "turbojpeg")]
 impl TurboDecompressorGuard {
     fn checkout(_strict_mode: bool) -> Result<Self, Freenect2Error> {
-        let cached = {
-            let mut pool = TURBOJPEG_POOL
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            pool.pop()
-        };
+        let cached = TURBOJPEG_LOCAL
+            .try_with(|cell| cell.borrow_mut().take())
+            .ok()
+            .flatten();
         let dec = match cached {
             Some(dec) => dec,
             None => turbojpeg::Decompressor::new().map_err(|err| Freenect2Error::JpegDecode {
@@ -223,7 +227,7 @@ impl TurboDecompressorGuard {
             })
     }
 
-    /// Mark the decompressor as healthy so [`Drop`] returns it to [`TURBOJPEG_POOL`].
+    /// Mark the decompressor as healthy so [`Drop`] returns it to [`TURBOJPEG_LOCAL`].
     /// Handles that encountered a corrupt JPEG or header error are discarded instead of
     /// recycled, preventing error-state poisoning in `libjpeg-turbo` 2.x.
     fn mark_clean(&mut self) {
@@ -238,12 +242,9 @@ impl Drop for TurboDecompressorGuard {
             return;
         }
         if let Some(dec) = self.decompressor.take() {
-            let mut pool = TURBOJPEG_POOL
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if pool.len() < MAX_TURBOJPEG_HANDLES {
-                pool.push(dec);
-            }
+            let _ = TURBOJPEG_LOCAL.try_with(|cell| {
+                *cell.borrow_mut() = Some(dec);
+            });
         }
     }
 }
@@ -333,8 +334,6 @@ fn swizzle_rgba_to_bgra(buf: &mut [u8]) {
 
 #[cfg(any(not(feature = "turbojpeg"), test))]
 const MAX_JPEG_STRIPES: usize = 6;
-#[cfg(feature = "turbojpeg")]
-const MAX_TURBOJPEG_HANDLES: usize = 4;
 #[cfg(any(not(feature = "turbojpeg"), test))]
 const MAX_POOLED_STRIPE_CAP: usize = 2 * 1024 * 1024;
 
